@@ -2,51 +2,54 @@ import { Catalog } from "@a2ui/web_core";
 import type { ComponentApi } from "@a2ui/web_core";
 import { basicCatalog } from "@a2ui/web_core/catalogs/basic/v1";
 import { CommonSchemas } from "@a2ui/web_core/v1_0";
-import { z } from "zod3";
+import { z } from "zod/v3";
+
+// Keep the deeply nested CommonSchemas types opaque so z.object() stays shallow.
+const dyn = (schema: unknown) => schema as z.ZodTypeAny;
 
 export const FINANCE_A2UI_CATALOG_ID =
   "https://architect-agent-desktop.local/a2ui/catalog/finance/1.0";
 
-export const FinanceChartApi = {
+export const FinanceChartApi: ComponentApi = {
   name: "FinanceChart",
   schema: z.object({
     chartType: z.enum([
       "line", "area", "column", "bar", "pie", "dualAxes",
       "scatter", "radar", "rose", "treemap", "waterfall", "sankey",
     ]),
-    data: CommonSchemas.DynamicValue,
-    title: CommonSchemas.DynamicString.optional(),
-    xField: CommonSchemas.DynamicString.optional(),
-    yField: CommonSchemas.DynamicString.optional(),
-    seriesField: CommonSchemas.DynamicString.optional(),
-    height: CommonSchemas.DynamicNumber.optional(),
-    options: CommonSchemas.DynamicValue.optional(),
-  }).strict(),
+    data: dyn(CommonSchemas.DynamicValue),
+    title: dyn(CommonSchemas.DynamicString).optional(),
+    xField: dyn(CommonSchemas.DynamicString).optional(),
+    yField: dyn(CommonSchemas.DynamicString).optional(),
+    seriesField: dyn(CommonSchemas.DynamicString).optional(),
+    height: dyn(CommonSchemas.DynamicNumber).optional(),
+    options: dyn(CommonSchemas.DynamicValue).optional(),
+  }).strict() as unknown as ComponentApi["schema"],
 };
 
-export const KnowledgeGraphApi = {
+export const KnowledgeGraphApi: ComponentApi = {
   name: "KnowledgeGraph",
   schema: z.object({
-    nodes: CommonSchemas.DynamicValue,
-    edges: CommonSchemas.DynamicValue.optional(),
+    nodes: dyn(CommonSchemas.DynamicValue),
+    edges: dyn(CommonSchemas.DynamicValue).optional(),
     layout: z.enum(["force", "dagre", "radial", "circular", "concentric"]).optional(),
-    title: CommonSchemas.DynamicString.optional(),
-    height: CommonSchemas.DynamicNumber.optional(),
-    interactive: CommonSchemas.DynamicBoolean.optional(),
-    selectedNodeId: CommonSchemas.DynamicString.optional(),
-    onNodeSelect: CommonSchemas.Action.optional(),
-  }).strict(),
+    title: dyn(CommonSchemas.DynamicString).optional(),
+    height: dyn(CommonSchemas.DynamicNumber).optional(),
+    interactive: dyn(CommonSchemas.DynamicBoolean).optional(),
+    selectedNodeId: dyn(CommonSchemas.DynamicString).optional(),
+    onNodeSelect: dyn(CommonSchemas.Action).optional(),
+  }).strict() as unknown as ComponentApi["schema"],
 };
 
-export const WorkflowDiagramApi = {
+export const WorkflowDiagramApi: ComponentApi = {
   name: "WorkflowDiagram",
   schema: z.object({
-    graphData: CommonSchemas.DynamicValue,
-    title: CommonSchemas.DynamicString.optional(),
-    height: CommonSchemas.DynamicNumber.optional(),
-    editable: CommonSchemas.DynamicBoolean.optional(),
-    onSave: CommonSchemas.Action.optional(),
-  }).strict(),
+    graphData: dyn(CommonSchemas.DynamicValue),
+    title: dyn(CommonSchemas.DynamicString).optional(),
+    height: dyn(CommonSchemas.DynamicNumber).optional(),
+    editable: dyn(CommonSchemas.DynamicBoolean).optional(),
+    onSave: dyn(CommonSchemas.Action).optional(),
+  }).strict() as unknown as ComponentApi["schema"],
 };
 
 export const FINANCE_A2UI_COMPONENT_APIS = [

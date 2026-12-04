@@ -1,4 +1,4 @@
-import type { CopilotClient, CopilotSession } from "@github/copilot-sdk" with { "resolution-mode": "import" };
+import type { CopilotClient, CopilotSession } from "@microsoft/copilot-sdk" with { "resolution-mode": "import" };
 import { z } from "zod";
 import type { AgentChatMessage, AgentModelInfo, AgentProvider, AgentSettings, AgentToolPermission, AgentUserGoalStatus, McpServerConfig } from "../shared/types";
 import { resolveMcpServerConfigs } from "./agent-extensions";
@@ -625,10 +625,14 @@ export class CopilotDesktopAgent {
 
  async inspectModels(provider: AgentProvider): Promise<AgentModelInfo[]> {
   if (provider === "codebuddy") { if(!isAgentDevMode())throw new Error("CodeBuddy is available only in local development mode."); const models=readCodeBuddyCatalog().map(model => normalizeModelInfo("codebuddy", model)).filter((m): m is AgentModelInfo => Boolean(m)); models.forEach(model=>this.inspectedModels.set("codebuddy:"+model.id,model)); return models; }
-  const { CopilotClient } = await import("@github/copilot-sdk");
+  const { CopilotClient, RuntimeConnection } = await import("@microsoft/copilot-sdk");
   const inspectDirectory = path.join(app.getPath("userData"), "copilot-inspect");
   mkdirSync(inspectDirectory, { recursive: true });
-  const client = new CopilotClient({ useLoggedInUser: true, mode: "empty", baseDirectory: inspectDirectory, env: copilotPluginEnvironment(await resolvedAgentProcessEnvironment()) });
+  const inspectRuntime = RuntimeConnection.forSpawnedStdio({
+    baseDirectory: inspectDirectory,
+    env: copilotPluginEnvironment(await resolvedAgentProcessEnvironment()),
+  });
+  const client = new CopilotClient({ mode: "empty", runtime: inspectRuntime, github: { useLoggedInUser: true } });
   try { await client.start(); const result = await client.listModels(); const models=(Array.isArray(result) ? result : []).map(model => normalizeModelInfo("copilot", model)).filter((m): m is AgentModelInfo => Boolean(m)); models.forEach(model=>this.inspectedModels.set("copilot:"+model.id,model)); return models; }
   finally { await client.stop().catch(() => undefined); }
  }
@@ -925,7 +929,7 @@ export class CopilotDesktopAgent {
      const modelId=this.settings.copilotModel.trim();
      if(modelId&&!this.inspectedModels.has("copilot:"+modelId))await this.inspectModels("copilot");
      if(generation!==this.generation)throw new Error("Copilot session startup was cancelled.");
-     const{CopilotClient,RuntimeConnection}=await import("@github/copilot-sdk");
+     const{CopilotClient,RuntimeConnection}=await import("@microsoft/copilot-sdk");
      const baseDirectory=this.workspacePath??path.join(app.getPath("userData"),"copilot-session");
      mkdirSync(baseDirectory,{recursive:true});
      const approvedDirectories=await this.approvedPluginDirectories("copilot");
@@ -941,12 +945,12 @@ export class CopilotDesktopAgent {
        pluginArgs=copilotPluginDirectoryArgs(stagedDirectories);
       }catch(error){await rmAsync(runtimeRoot,{recursive:true,force:true});throw error;}
      }
-     const connection=pluginArgs.length?RuntimeConnection.forStdio({args:pluginArgs}):undefined;
-     client=new CopilotClient({useLoggedInUser:true,mode:"empty",baseDirectory,env:runtimeEnvironment,...(connection?{connection}:{})});
+     const runtime=RuntimeConnection.forSpawnedStdio({args:pluginArgs,env:runtimeEnvironment,baseDirectory});
+     client=new CopilotClient({mode:"empty",runtime,github:{useLoggedInUser:true}});
      this.client=client;
      await client.start();
      if(generation!==this.generation)throw new Error("Copilot session startup was cancelled.");
-     const{defineTool,ToolSet}=await import("@github/copilot-sdk");
+     const{defineTool,ToolSet}=await import("@microsoft/copilot-sdk");
      const tools=await this.handlers();
      this.registeredTools = tools.map(({ name, description, schema }) => ({ name, description, schema }));
      const configuredMcpServers=this.configuredMcpServers("copilot",runtimeEnvironment);
