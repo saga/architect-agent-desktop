@@ -12,11 +12,11 @@
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json",
     "build": "npm run clean && npm run typecheck && vite build && tsc -p tsconfig.electron.json",
-    "package:mac": "npm run typecheck && npm test && npm run build && npm run test:layout:run && electron-builder --mac dmg zip --publish never",
-    "package:win": "npm run typecheck && npm test && npm run build && npm run test:layout:run && electron-builder --win nsis --publish never",
+    "package:mac": "npm run typecheck && npm test && npm run build && npm run test:layout:run && cross-env NODE_USE_SYSTEM_CA=1 electron-builder --mac dmg zip --x64 --publish never",
+    "package:win": "npm run typecheck && npm test && npm run build && npm run test:layout:run && cross-env NODE_USE_SYSTEM_CA=1 electron-builder --win portable --x64 --publish never",
     "test:layout": "npm run build && npm run test:layout:run",
     "test": "vitest run",
-    "package": "npm run typecheck && npm test && npm run build && npm run test:layout:run && electron-builder --publish never",
+    "package": "npm run typecheck && npm test && npm run build && npm run test:layout:run && cross-env NODE_USE_SYSTEM_CA=1 electron-builder --x64 --publish never",
     "test:layout:run": "node --test tests/layout-engine.test.mjs",
     "test:schedule-browser-session": "node tests/schedule-browser-session.integration.mjs",
     "test:utility-process-runtime": "node tests/utility-process-runtime.integration.mjs"
@@ -85,19 +85,12 @@
     "win": {
       "target": [
         {
-          "target": "nsis",
+          "target": "portable",
           "arch": [
             "x64"
           ]
         }
       ]
-    },
-    "nsis": {
-      "oneClick": true,
-      "perMachine": false,
-      "allowElevation": false,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
     },
     "asarUnpack": [
       "**/*.node"
