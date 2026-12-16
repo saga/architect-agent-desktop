@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, Input, Popconfirm, Radio, Select, Switch, message } from "antd";
 import { DeleteOutlined, PlusOutlined, TeamOutlined } from "@ant-design/icons";
 import type { AgentExpert, AgentToolPermission, PluginSummary } from "../shared/types";
@@ -50,6 +50,7 @@ export default function ExpertManager({ onChanged }: ExpertManagerProps) {
   const [draft, setDraft] = useState(EMPTY_EXPERT);
   const [creating, setCreating] = useState(false);
   const [saving, setSaving] = useState(false);
+  const dirty = useRef(false);
 
   const refresh = async (preferredId?: string) => {
     try {
@@ -75,7 +76,7 @@ export default function ExpertManager({ onChanged }: ExpertManagerProps) {
   }, []);
 
   useEffect(() => {
-    if (creating) return;
+    if (creating || dirty.current) return;
     const selected = experts.find(item => item.id === selectedId);
     if (selected) {
       const { createdAt: _createdAt, updatedAt: _updatedAt, ...values } = selected;
@@ -84,12 +85,14 @@ export default function ExpertManager({ onChanged }: ExpertManagerProps) {
   }, [experts, selectedId, creating]);
 
   const startCreate = () => {
+    dirty.current = false;
     setCreating(true);
     setSelectedId(null);
     setDraft({ ...EMPTY_EXPERT });
   };
 
   const update = <K extends keyof typeof EMPTY_EXPERT>(key: K, value: (typeof EMPTY_EXPERT)[K]) => {
+    dirty.current = true;
     setDraft(current => ({ ...current, [key]: value }));
   };
 
@@ -120,6 +123,7 @@ export default function ExpertManager({ onChanged }: ExpertManagerProps) {
       setExperts(updated);
       setSelectedId(id);
       setCreating(false);
+      dirty.current = false;
       await refresh(id);
       onChanged();
       message.success("Expert 已保存。");
@@ -211,7 +215,15 @@ export default function ExpertManager({ onChanged }: ExpertManagerProps) {
             </label>
           </div>
           <footer className="pure-editor-actions">
-            <Button onClick={() => { setCreating(false); if (!selectedId) setSelectedId(experts[0]?.id ?? null); }}>取消</Button>
+            <Button onClick={() => {
+              dirty.current = false;
+              setCreating(false);
+              const selected = experts.find(item => item.id === selectedId);
+              if (selected) {
+                const { createdAt: _createdAt, updatedAt: _updatedAt, ...values } = selected;
+                setDraft(values);
+              } else if (!selectedId) setSelectedId(experts[0]?.id ?? null);
+            }}>取消</Button>
             <Button type="primary" loading={saving} onClick={() => void save()}>保存 Expert</Button>
           </footer>
         </> : <div className="pure-empty-state"><TeamOutlined /><strong>选择一个 Expert</strong><span>或者创建新的专业角色。</span></div>}

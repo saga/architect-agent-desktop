@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { Button, Select, message } from "antd";
 import { EyeOutlined, EyeInvisibleOutlined } from "@ant-design/icons";
 import type { AgentWorkspacePreferences, AgentWorkspaceRightTab, AgentWorkspaceSnapshot, BrowserState } from "../shared/types";
@@ -178,6 +178,24 @@ export default function PureAgentWorkspace({ browserState }: PureAgentWorkspaceP
     if (current) void savePreferences({ ...current.preferences, mode: "pure" });
   };
 
+  const onSplitterKeyDown = (kind: SplitDrag["kind"], event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!preferences) return;
+    const smaller = kind === "left" ? "ArrowLeft" : "ArrowRight";
+    const larger = kind === "left" ? "ArrowRight" : "ArrowLeft";
+    if (event.key !== smaller && event.key !== larger) return;
+    event.preventDefault();
+    const current = kind === "left" ? preferences.leftWidth : preferences.rightWidth;
+    const delta = event.key === larger ? 16 : -16;
+    const next = kind === "left"
+      ? Math.max(220, Math.min(420, current + delta))
+      : Math.max(360, Math.min(820, current - delta));
+    void savePreferences({
+      ...preferences,
+      mode: "pure",
+      ...(kind === "left" ? { leftWidth: next } : { rightWidth: next }),
+    });
+  };
+
   useEffect(() => {
     latestSnapshot.current = snapshot;
   }, [snapshot]);
@@ -203,6 +221,8 @@ export default function PureAgentWorkspace({ browserState }: PureAgentWorkspaceP
       onSwitchToSidepanel={() => void switchToSidepanel()}
     />
     <div className="pure-left-splitter" role="separator" aria-orientation="vertical"
+      aria-label="调整左侧栏宽度" aria-valuemin={220} aria-valuemax={420} aria-valuenow={preferences.leftWidth} tabIndex={0}
+      onKeyDown={event => onSplitterKeyDown("left", event)}
       onPointerDown={event => onSplitterPointerDown("left", event)} onPointerMove={onSplitterPointerMove}
       onPointerUp={onSplitterPointerUp} onPointerCancel={onSplitterPointerUp} />
     <section className="pure-agent-center">
@@ -216,7 +236,8 @@ export default function PureAgentWorkspace({ browserState }: PureAgentWorkspaceP
             <Select size="small" value={activeTask?.expertId ?? ""} style={{ width: 160 }}
               onChange={value => void updateTaskExpert(value || null)}
               options={[{ label: "默认 Agent", value: "" }, ...snapshot.experts.map(expert => ({ label: expert.name, value: expert.id }))]} />
-            <Button type="text" size="small" icon={preferences.rightPanelVisible ? <EyeInvisibleOutlined /> : <EyeOutlined />}
+            <Button type="text" size="small" aria-label={preferences.rightPanelVisible ? "隐藏右侧工作区" : "显示右侧工作区"}
+              icon={preferences.rightPanelVisible ? <EyeInvisibleOutlined /> : <EyeOutlined />}
               onClick={toggleRightPane}>{preferences.rightPanelVisible ? "隐藏右侧" : "显示右侧"}</Button>
           </div>
         </header>
@@ -236,6 +257,8 @@ export default function PureAgentWorkspace({ browserState }: PureAgentWorkspaceP
     </section>
     {preferences.rightPanelVisible && <>
       <div className="pure-right-splitter" role="separator" aria-orientation="vertical"
+        aria-label="调整右侧栏宽度" aria-valuemin={360} aria-valuemax={820} aria-valuenow={preferences.rightWidth} tabIndex={0}
+        onKeyDown={event => onSplitterKeyDown("right", event)}
         onPointerDown={event => onSplitterPointerDown("right", event)} onPointerMove={onSplitterPointerMove}
         onPointerUp={onSplitterPointerUp} onPointerCancel={onSplitterPointerUp} />
       <PureAgentRightPanel snapshot={snapshot} browserState={browserState} activeTab={preferences.rightPanelTab}

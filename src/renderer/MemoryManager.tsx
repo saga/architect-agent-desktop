@@ -6,15 +6,16 @@ import {
 import type {
   AgentMemoryDreamRunDetail, AgentMemoryNoteView, AgentMemorySnapshot, AgentTask,
 } from "../shared/types";
+import { isSafeExternalUrl } from "./url-safety";
 
 const { Text, Paragraph } = Typography;
 
-function valueOf(row: Record<string, unknown>, key: string): string {
-  const value = row[key];
+function valueOf(row: object, key: string): string {
+  const value = (row as Record<string, unknown>)[key];
   return value === null || value === undefined ? "" : String(value);
 }
-function numberOf(row: Record<string, unknown>, key: string): number {
-  const value = Number(row[key]);
+function numberOf(row: object, key: string): number {
+  const value = Number((row as Record<string, unknown>)[key]);
   return Number.isFinite(value) ? value : 0;
 }
 function dateOf(value: unknown): string {
@@ -246,6 +247,10 @@ export default function MemoryManager() {
   };
 
   const openExternalSource = async (url: string) => {
+    if (!isSafeExternalUrl(url)) {
+      message.error("链接协议不受支持，未打开。");
+      return;
+    }
     try {
       await window.browser.openExternal(url);
     } catch (error) {
@@ -506,14 +511,14 @@ export default function MemoryManager() {
       <Tabs activeKey={activeTab} onChange={setActiveTab} items={[
         { key: "notes", label: "Memory Notes", children: <Table rowKey="id" size="small" pagination={{ pageSize: 8 }} dataSource={snapshot.notes} columns={noteColumns} locale={{ emptyText: "还没有持久记忆。完成重要任务后运行 Dreaming。" }} /> },
         { key: "knowledge", label: "知识页", children: <List dataSource={snapshot.knowledge} locale={{ emptyText: "尚未发布主题知识页" }} renderItem={item => <List.Item><List.Item.Meta title={<Space><Text strong>{valueOf(item, "title")}</Text><Tag>{valueOf(item, "slug")}</Tag><Tag>v{valueOf(item, "version")}</Tag></Space>} description={<><Paragraph ellipsis={{ rows: 3, expandable: true }}>{valueOf(item, "content")}</Paragraph><Text type="secondary">来源 Notes：{Array.isArray(item.sourceNoteIds) ? item.sourceNoteIds.join(", ") : ""}</Text></>} /></List.Item>} /> },
-        { key: "relationships", label: "记忆关系", children: <Table rowKey={row => valueOf(row, "id")} size="small" pagination={{ pageSize: 10 }} dataSource={snapshot.relationships} columns={[
+        { key: "relationships", label: "记忆关系", children: <Table rowKey={row => valueOf(row, "id")} size="small" pagination={{ pageSize: 10 }} dataSource={snapshot.relationships as unknown as Record<string, unknown>[]} columns={[
           { title: "来源 Note", dataIndex: "source_note_id", key: "source" },
           { title: "关系", dataIndex: "relationship", key: "relationship", render: (value: unknown) => <Tag>{String(value)}</Tag> },
           { title: "目标 Note", dataIndex: "target_note_id", key: "target" },
           { title: "依据", dataIndex: "details", key: "details" },
           { title: "建立时间", key: "created", render: (_: unknown, row: Record<string, unknown>) => dateOf(row.created_at) },
         ]} locale={{ emptyText: "尚未建立 Note 之间的关系" }} /> },
-        { key: "dreaming", label: "Dreaming Runs", children: <Table rowKey="id" size="small" pagination={{ pageSize: 8 }} dataSource={snapshot.dreamRuns} columns={runColumns} locale={{ emptyText: "尚无 Dreaming 记录" }} /> },
+        { key: "dreaming", label: "Dreaming Runs", children: <Table rowKey="id" size="small" pagination={{ pageSize: 8 }} dataSource={snapshot.dreamRuns as unknown as Record<string, unknown>[]} columns={runColumns} locale={{ emptyText: "尚无 Dreaming 记录" }} /> },
       ]} />
     </>}
     <Modal

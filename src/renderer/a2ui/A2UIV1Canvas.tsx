@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Empty, Space, Tag, Typography } from "antd";
 import { A2uiSurface } from "@a2ui/react";
 import { injectStyles } from "@a2ui/react/styles";
@@ -6,17 +6,12 @@ import { MessageProcessor } from "@a2ui/web_core";
 import type { SurfaceModel } from "@a2ui/web_core";
 import type { ReactCatalogComponent } from "@a2ui/react";
 import type { AgentToRendererMessage } from "@a2ui/agent";
-type RendererAction = {
-  name: string;
-  surfaceId: string;
-  sourceComponentId: string;
-  timestamp: string;
-  context: Record<string, unknown>;
-  userMessage?: string;
-  metadata?: { extensions?: Record<string, unknown> };
-};
-export type RendererToAgentMessage = { version: "1.0"; action: RendererAction };
+import type { RendererToAgentAction, RendererToAgentMessage } from "../../shared/types";
+import ErrorBoundary from "../ErrorBoundary";
 import { financeRendererCatalog } from "./finance-renderer-catalog";
+
+export const MAX_A2UI_V1_MESSAGE_BYTES = 1_000_000;
+export const MAX_A2UI_V1_MESSAGES = 100;
 
 export interface A2UIV1CanvasProps {
   taskId?: string;
@@ -27,15 +22,24 @@ export interface A2UIV1CanvasProps {
 
 export default function A2UIV1Canvas({ taskId, messages, onRendererMessage, title = "交互式分析" }: A2UIV1CanvasProps) {
   const [surfaces, setSurfaces] = useState<Array<SurfaceModel<ReactCatalogComponent>>>([]);
-  const [generation, setGeneration] = useState(0);
   const [errors, setErrors] = useState<string[]>([]);
   const onRendererMessageRef = useRef(onRendererMessage);
   const processedCount = useRef(0);
-  onRendererMessageRef.current = onRendererMessage;
-  const processor = useMemo(() => new MessageProcessor<ReactCatalogComponent>(
+
+  useEffect(() => {
+    onRendererMessageRef.current = onRendererMessage;
+  }, [onRendererMessage]);
+
+  // A processor owns its Surface model and action callbacks. Replacing it via
+  // state (instead of a generation state inside useMemo) keeps the render
+  // phase pure and makes disposal follow React's effect lifecycle.
+  const createProcessor = useCallback(() => new MessageProcessor<ReactCatalogComponent>(
     [financeRendererCatalog],
     (action) => {
-      onRendererMessageRef.current?.({ version: "1.0", action: action as unknown as RendererAction });
+      onRendererMessageRef.current?.({
+        version: "1.0",
+        action: action as unknown as RendererToAgentAction,
+      });
     },
     {
       version: "1.0",
@@ -43,13 +47,12 @@ export default function A2UIV1Canvas({ taskId, messages, onRendererMessage, titl
         setErrors(current => [...current.slice(-4), error.error?.message ?? "A2UI 1.0 渲染失败"]);
       },
     },
-  ), [generation]);
+  ), []);
+  const [processor, setProcessor] = useState(createProcessor);
 
   const refreshSurfaces = useCallback(() => {
     const nextSurfaces = [...processor.model.surfacesMap.values()];
     setSurfaces(nextSurfaces);
-    // A canvas can mount before a Task is selected, and React may deliver a
-    // final surface update while the previous Task is being unmounted.
     // Never invent a task ID or register against a different active Task.
     if (!taskId) return;
     void window.browser.agentA2uiRegisterSurfaces(taskId, nextSurfaces.map(surface => surface.id)).catch(() => undefined);
@@ -75,14 +78,20 @@ export default function A2UIV1Canvas({ taskId, messages, onRendererMessage, titl
       processedCount.current = 0;
       setSurfaces([]);
       setErrors([]);
-      setGeneration(value => value + 1);
+      setProcessor(createProcessor());
       return;
     }
     const pending = messages.slice(processedCount.current);
     for (const payload of pending) {
+      if (new TextEncoder().encode(payload).byteLength > MAX_A2UI_V1_MESSAGE_BYTES) {
+        setErrors(current => [...current.slice(-4), `A2UI 1.0 单条消息超过 ${MAX_A2UI_V1_MESSAGE_BYTES} 字节。`]);
+        continue;
+      }
       try {
         const parsed = JSON.parse(payload) as AgentToRendererMessage[];
-        if (!Array.isArray(parsed) || parsed.length > 100) throw new Error("A2UI 1.0 消息必须是最多 100 条消息的数组。");
+        if (!Array.isArray(parsed) || parsed.length > MAX_A2UI_V1_MESSAGES) {
+          throw new Error(`A2UI 1.0 消息必须是最多 ${MAX_A2UI_V1_MESSAGES} 条消息的数组。`);
+        }
         const result = processor.processMessagesWithErrors(parsed);
         if (result.length) {
           setErrors(current => [...current, ...result.map(error => error.error?.message ?? "A2UI 消息校验失败")].slice(-5));
@@ -93,7 +102,7 @@ export default function A2UIV1Canvas({ taskId, messages, onRendererMessage, titl
     }
     processedCount.current = messages.length;
     refreshSurfaces();
-  }, [messages, processor, refreshSurfaces]);
+  }, [messages, processor, refreshSurfaces, createProcessor]);
 
   if (!messages.length && !surfaces.length) return null;
   return <section className="agent-a2ui-v1-canvas" style={{ display: "grid", gap: 12, minWidth: 0 }}>
@@ -105,7 +114,7 @@ export default function A2UIV1Canvas({ taskId, messages, onRendererMessage, titl
     {errors.map((error, index) => <Alert key={index} type="warning" showIcon message={error} />)}
     {surfaces.length
       ? surfaces.map(surface => <div className="agent-a2ui-v1-surface" key={surface.id}>
-          <A2uiSurface surface={surface} />
+          <ErrorBoundary title="A2UI 界面渲染失败"><A2uiSurface surface={surface} /></ErrorBoundary>
         </div>)
       : <Empty description="尚无可显示的 A2UI Surface" />}
   </section>;

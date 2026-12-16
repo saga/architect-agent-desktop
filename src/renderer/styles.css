@@ -118,6 +118,21 @@ button { color: inherit; }
   font-size: 12.5px;
 }
 
+.tab-activate {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  height: 100%;
+  padding: 0 0 0 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
 .tab:hover { background: rgba(0, 0, 0, 0.045); }
 .tab.active {
   color: #1f2328;
@@ -948,12 +963,14 @@ button { color: inherit; }
 .pure-right-tab-strip { display:flex; height:34px; align-items:center; gap:4px; padding:0 8px; }
 .pure-right-tabs { display:flex; min-width:0; flex:1; gap:3px; overflow:auto; scrollbar-width:none; }
 .pure-right-tabs::-webkit-scrollbar { display:none; }
-.pure-right-tab { display:flex; min-width:0; max-width:190px; height:26px; flex:1 1 0; align-items:center; gap:6px; padding:0 7px; border:0; border-radius:5px; background:transparent; color:#647080; font-size:9px; cursor:pointer; }
+.pure-right-tab { display:flex; min-width:0; max-width:190px; height:26px; flex:1 1 0; align-items:center; gap:4px; padding:0 5px 0 7px; border:0; border-radius:5px; background:transparent; color:#647080; font-size:9px; }
+.pure-right-tab-select { display:flex; min-width:0; flex:1; align-items:center; gap:6px; padding:0; border:0; background:transparent; color:inherit; font:inherit; cursor:pointer; }
 .pure-right-tab.active { background:#fff; color:#283647; box-shadow:0 0 0 1px #e6e9ed; }
-.pure-right-tab>span:first-child { display:flex; flex:0 0 13px; align-items:center; justify-content:center; }
+.pure-right-tab-select>span:first-child { display:flex; flex:0 0 13px; align-items:center; justify-content:center; }
 .pure-right-tab img { width:13px; height:13px; object-fit:contain; }
-.pure-right-tab>span:nth-child(2) { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.pure-right-tab-close { color:#a2aab4; font-size:13px; }
+.pure-right-tab-select>span:nth-child(2) { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.pure-right-tab-close { display:inline-flex; flex:0 0 auto; align-items:center; justify-content:center; width:16px; height:16px; padding:0; border:0; border-radius:4px; background:transparent; color:#a2aab4; font-size:13px; cursor:pointer; }
+.pure-right-tab-close:hover { background:#e9edf2; color:#35404e; }
 .pure-right-browser-toolbar { display:flex; height:38px; align-items:center; gap:3px; padding:0 8px 6px; }
 .pure-right-browser-toolbar .ant-btn { width:23px; height:24px; color:#647080; }
 .pure-right-browser-toolbar form { min-width:0; flex:1; }

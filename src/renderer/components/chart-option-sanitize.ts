@@ -43,8 +43,20 @@ function sanitizeValue(input: unknown, depth: number): unknown {
   return output;
 }
 
+/** JSON.stringify silently drops function values, so detect callbacks first. */
+function hasFunctionValue(value: unknown, depth = 0): boolean {
+  if (depth > MAX_DEPTH) return true;
+  if (typeof value === "function") return true;
+  if (Array.isArray(value)) return value.some(item => hasFunctionValue(item, depth + 1));
+  if (value && typeof value === "object") {
+    return Object.values(value as Record<string, unknown>).some(item => hasFunctionValue(item, depth + 1));
+  }
+  return false;
+}
+
 export function sanitizeEChartsOption<T>(value: T): SanitizeEChartsResult<T> {
   try {
+    if (hasFunctionValue(value)) return { ok: false, error: "图表配置包含回调函数。" };
     const serialized = JSON.stringify(value);
     if (serialized === undefined) return { ok: false, error: "图表配置无法序列化。" };
     if (serialized.length > MAX_ECHARTS_OPTION_CHARS) return { ok: false, error: "图表配置超过 50 KB。" };

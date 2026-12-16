@@ -25,7 +25,9 @@ export default function KnowledgeGraph({
   const previousSelectedNode = useRef<string | null>(null);
   const [renderError, setRenderError] = useState<string | null>(null);
   const callbacks = useRef({ setSelectedNodeId, onNodeSelect });
-  callbacks.current = { setSelectedNodeId, onNodeSelect };
+  useEffect(() => {
+    callbacks.current = { setSelectedNodeId, onNodeSelect };
+  }, [setSelectedNodeId, onNodeSelect]);
   const data = useMemo(() => normalizeKnowledgeGraphData(nodes, edges), [nodes, edges]);
   const validNodeIds = useMemo(() => new Set(data?.nodes.map(node => node.id) ?? []), [data]);
 

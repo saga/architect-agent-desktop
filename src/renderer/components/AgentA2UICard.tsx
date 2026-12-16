@@ -1,8 +1,9 @@
-import { lazy, Suspense, useMemo, type ReactNode } from "react";
+import { lazy, Suspense, useMemo, type ComponentProps, type ReactNode } from "react";
 import { Alert, Button, Card, Divider, Spin, Statistic, Table, Typography } from "antd";
 import { XCard, registerCatalog } from "@ant-design/x-card";
-import type { ActionPayload, Catalog } from "@ant-design/x-card";
-import { AGENT_A2UI_CATALOG_ID } from "../../shared/a2ui";
+import type { ActionPayload, XAgentCommand_v0_9, Catalog } from "@ant-design/x-card";
+import { AGENT_A2UI_CATALOG_ID, validateAgentA2UICommands } from "../../shared/a2ui";
+import ErrorBoundary from "../ErrorBoundary";
 import { sanitizeEChartsOption } from "./chart-option-sanitize";
 
 // The legacy ECharts stack is only needed for historical v0 cards; keep it
@@ -11,45 +12,41 @@ const FinancialChart = lazy(() => import("./FinancialChart"));
 
 /** Hard limits for agent-supplied v0 payloads, checked before JSON.parse. */
 export const MAX_A2UI_V0_CONTENT_CHARS = 256_000;
+export const MAX_A2UI_V0_CONTENT_BYTES = 256_000;
 export const MAX_A2UI_V0_COMMANDS = 100;
 
-const catalog = {
+const cardCatalog: Catalog = {
   catalogId: AGENT_A2UI_CATALOG_ID,
   components: {
     Column: { type: "object", properties: { gap: { type: "number", minimum: 4, maximum: 32 } } },
     Row: { type: "object", properties: { gap: { type: "number", minimum: 4, maximum: 32 } } },
     Card: { type: "object", properties: { title: { type: "string", maxLength: 200 } } },
-    Text: { type: "object", properties: { text: { type: "string", maxLength: 10000 }, variant: { enum: ["title", "heading", "body", "secondary"] } }, required: ["text"] },
+    Text: { type: "object", properties: { text: { type: "string", maxLength: 12_000 }, variant: { enum: ["title", "heading", "body", "secondary"] } }, required: ["text"] },
     Metric: { type: "object", properties: { title: { type: "string", maxLength: 200 }, value: { type: ["string", "number"] }, suffix: { type: "string", maxLength: 32 }, precision: { type: "number", minimum: 0, maximum: 6 }, status: { enum: ["normal", "positive", "negative"] } }, required: ["title", "value"] },
-    FinancialChart: {
-      type: "object",
-      properties: {
-        label: { type: "string", maxLength: 200 },
-        height: { type: "number", minimum: 220, maximum: 760 },
-        option: { type: "object", description: "ECharts option; must pass the renderer's fail-closed sanitizer (no callbacks/HTML/scriptable URLs, <=50KB)." },
-      },
-      required: ["option"],
-    },
-    DataTable: {
-      type: "object",
-      properties: {
-        columns: { type: "array", maxItems: 30, items: { type: "object", properties: { title: { type: "string" }, dataIndex: { type: "string" }, key: { type: "string" } }, additionalProperties: true } },
-        data: { type: "array", maxItems: 500, items: { type: "object" } },
-        pageSize: { type: "number", minimum: 1, maximum: 50 },
-      },
-      required: ["columns", "data"],
-    },
+    FinancialChart: { type: "object", properties: {
+      label: { type: "string", maxLength: 200 },
+      height: { type: "number", minimum: 220, maximum: 760 },
+      option: { type: "object", description: "ECharts option; must pass the shared fail-closed sanitizer (no callbacks/HTML/scriptable URLs, <=50KB)." },
+    }, required: ["option"] },
+    DataTable: { type: "object", properties: {
+      columns: { type: "array", maxItems: 30, items: { type: "object" } },
+      data: { type: "array", maxItems: 500, items: { type: "object" } },
+      pageSize: { type: "number", minimum: 1, maximum: 50 },
+    }, required: ["columns", "data"] },
     Divider: { type: "object", properties: { orientation: { enum: ["horizontal", "vertical"] } } },
     Button: { type: "object", properties: { text: { type: "string", maxLength: 200 }, label: { type: "string", maxLength: 200 }, variant: { enum: ["default", "primary"] }, disabled: { type: "boolean" }, action: { type: "object" } }, required: ["action"] },
   },
-} as unknown as Catalog;
+};
 
+// Registration is idempotent and happens once when this lazily loaded module
+// is imported, not on every render.
 let catalogRegistered = false;
 function ensureCatalogRegistered(): void {
   if (catalogRegistered) return;
-  registerCatalog(catalog);
+  registerCatalog(cardCatalog);
   catalogRegistered = true;
 }
+ensureCatalogRegistered();
 
 type DynamicProps = Record<string, unknown> & { children?: ReactNode };
 
@@ -57,8 +54,7 @@ function textOf(value: unknown): string {
   return value === null || value === undefined ? "" : String(value);
 }
 function numberOf(value: unknown, fallback: number): number {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : fallback;
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 function recordOf(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -81,7 +77,8 @@ function Text({ text, variant = "body" }: DynamicProps) {
 
 function Metric({ title, value, suffix, precision, status = "normal" }: DynamicProps) {
   return <Card size="small" style={{ minWidth: 140, flex: "1 1 160px" }}>
-    <Statistic title={textOf(title)} value={(typeof value === "string" || typeof value === "number") ? value : "—"} suffix={typeof suffix === "string" ? suffix : undefined}
+    <Statistic title={textOf(title)} value={(typeof value === "string" || typeof value === "number") ? value : "—"}
+      suffix={typeof suffix === "string" ? suffix : undefined}
       precision={typeof precision === "number" ? Math.max(0, Math.min(6, precision)) : undefined}
       valueStyle={status === "positive" ? { color: "#cf1322" } : status === "negative" ? { color: "#389e0d" } : undefined} />
   </Card>;
@@ -99,9 +96,11 @@ function DynamicChart(props: DynamicProps) {
   // degrades to this warning instead of reaching ECharts at all.
   const check = sanitizeEChartsOption(props.option);
   if (!check.ok) return <Alert type="warning" message="图表无法渲染" description={check.error} />;
-  return <Suspense fallback={<Spin size="small" />}>
-    <FinancialChart option={check.option as Record<string, unknown>} height={numberOf(props.height, 360)} label={textOf(props.label) || undefined} />
-  </Suspense>;
+  return <ErrorBoundary title="图表渲染失败">
+    <Suspense fallback={<Spin size="small" />}>
+      <FinancialChart option={check.option as Record<string, unknown>} height={numberOf(props.height, 360)} label={textOf(props.label) || undefined} />
+    </Suspense>
+  </ErrorBoundary>;
 }
 
 function ActionButton({ text, label, variant = "default", disabled, action, onAction }: DynamicProps) {
@@ -131,10 +130,11 @@ function DynamicTable({ columns, data, pageSize = 8 }: DynamicProps) {
     columns={safeColumns} dataSource={safeData} rowKey={(row: Record<string, unknown>, index) => String(row.id ?? index)} />;
 }
 
-const components = {
+type CardComponents = NonNullable<ComponentProps<typeof XCard.Box>["components"]>;
+const components: CardComponents = {
   Column, Row, Card: DynamicCard, Text, Metric, FinancialChart: DynamicChart,
   DataTable: DynamicTable, Divider: () => <Divider style={{ margin: "6px 0" }} />, Button: ActionButton,
-} as Record<string, (props: DynamicProps) => ReactNode>;
+};
 
 interface AgentA2UICardProps {
   content: string;
@@ -142,28 +142,29 @@ interface AgentA2UICardProps {
 }
 
 export default function AgentA2UICard({ content, onAction }: AgentA2UICardProps) {
-  ensureCatalogRegistered();
   const parsed = useMemo(() => {
     try {
       if (content.length > MAX_A2UI_V0_CONTENT_CHARS) throw new Error("A2UI 卡片内容超过 256 KB 上限。");
-      const value = JSON.parse(content) as unknown;
-      if (!Array.isArray(value)) throw new Error("A2UI commands 必须是数组。");
-      if (value.length > MAX_A2UI_V0_COMMANDS) throw new Error("A2UI commands 最多 100 条。");
-      const surfaceCommand = value.find(item => item && typeof item === "object" && "createSurface" in item) as { createSurface?: { surfaceId?: string } } | undefined;
+      if (new TextEncoder().encode(content).byteLength > MAX_A2UI_V0_CONTENT_BYTES) {
+        throw new Error("A2UI 卡片内容超过 256 KB 上限。");
+      }
+      const commands = validateAgentA2UICommands(JSON.parse(content) as unknown);
+      if (commands.length > MAX_A2UI_V0_COMMANDS) throw new Error("A2UI commands 最多 100 条。");
+      const surfaceCommand = commands.find(item => item && typeof item === "object" && "createSurface" in item) as { createSurface?: { surfaceId?: string } } | undefined;
       const surfaceId = surfaceCommand?.createSurface?.surfaceId;
       if (typeof surfaceId !== "string" || !surfaceId) throw new Error("A2UI Surface 缺失。");
-      return { commands: value, surfaceId, error: "" };
+      return { commands: commands as unknown as XAgentCommand_v0_9[], surfaceId, error: "" };
     } catch (error) {
-      return { commands: [] as unknown[], surfaceId: "", error: error instanceof Error ? error.message : String(error) };
+      return { commands: [] as XAgentCommand_v0_9[], surfaceId: "", error: error instanceof Error ? error.message : String(error) };
     }
   }, [content]);
 
   if (parsed.error) return <Alert type="warning" showIcon message="无法渲染 Agent 卡片" description={parsed.error} />;
   return <div className="agent-a2ui-card">
     <XCard.Box
-      commands={parsed.commands as never}
+      commands={parsed.commands}
       onAction={(payload: ActionPayload) => onAction?.(payload)}
-      components={components as never}
+      components={components}
     >
       <XCard.Card id={parsed.surfaceId} />
     </XCard.Box>

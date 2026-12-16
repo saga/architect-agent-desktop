@@ -1,12 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Button, Empty, Input, Tabs, Tooltip, message } from "antd";
 import { ArrowLeftOutlined, ArrowRightOutlined, FileOutlined, FolderOpenOutlined, GlobalOutlined, ReloadOutlined } from "@ant-design/icons";
 import XMarkdown from "@ant-design/x-markdown";
 import { markdownComponents } from "./MarkdownLink";
 import AgentA2UICard from "./components/AgentA2UICard";
-import A2UIV1Canvas from "./a2ui/A2UIV1Canvas";
-import type { RendererToAgentMessage } from "./a2ui/A2UIV1Canvas";
-import type { AgentSessionItem, AgentWorkspaceRightTab, AgentWorkspaceSnapshot, BrowserState } from "../shared/types";
+import ErrorBoundary from "./ErrorBoundary";
+
+const A2UIV1Canvas = lazy(() => import("./a2ui/A2UIV1Canvas"));
+import type { AgentSessionItem, AgentWorkspaceRightTab, AgentWorkspaceSnapshot, BrowserState, RendererToAgentMessage } from "../shared/types";
 
 interface PureAgentRightPanelProps {
   snapshot: AgentWorkspaceSnapshot;
@@ -88,7 +89,7 @@ export default function PureAgentRightPanel({ snapshot, browserState, activeTab,
       .then(items => { if (active) setMessages(items); })
       .catch(() => undefined);
     return () => { active = false; };
-  }, [task?.id, snapshot.tasks.find(item => item.id === task?.id)?.updatedAt]);
+  }, [task?.id, task?.updatedAt]);
 
   const openFile = async (file: string) => {
     if (!task?.workspacePath) return;
@@ -133,22 +134,26 @@ export default function PureAgentRightPanel({ snapshot, browserState, activeTab,
       <div className="pure-right-browser-chrome" ref={chromeRef}>
         <div className="pure-right-tab-strip">
           <div className="pure-right-tabs">
-            {browserState.tabs.map(tab => <button type="button" key={tab.id}
-              className={"pure-right-tab" + (tab.id === browserState.activeTabId ? " active" : "")}
-              onClick={() => void window.browser.activateTab(tab.id)} title={tabTitle(tab)}>
-              <span>{tab.favicon ? <img src={tab.favicon} alt="" /> : <GlobalOutlined />}</span>
-              <span>{tabTitle(tab)}</span>
-              <span className="pure-right-tab-close" onClick={event => { event.stopPropagation(); void window.browser.closeTab(tab.id); }}>×</span>
-            </button>)}
+            {browserState.tabs.map(tab => <div key={tab.id}
+              className={"pure-right-tab" + (tab.id === browserState.activeTabId ? " active" : "")}>
+              <button type="button" className="pure-right-tab-select" title={tabTitle(tab)}
+                aria-current={tab.id === browserState.activeTabId ? "page" : undefined}
+                onClick={() => void window.browser.activateTab(tab.id)}>
+                <span>{tab.favicon ? <img src={tab.favicon} alt="" /> : <GlobalOutlined />}</span>
+                <span>{tabTitle(tab)}</span>
+              </button>
+              <button type="button" className="pure-right-tab-close" aria-label={"关闭 " + tabTitle(tab)}
+                title={"关闭 " + tabTitle(tab)} onClick={() => void window.browser.closeTab(tab.id)}>×</button>
+            </div>)}
           </div>
-          <Tooltip title="New tab"><Button type="text" size="small" onClick={() => void window.browser.createTab()}>+</Button></Tooltip>
+          <Tooltip title="New tab"><Button type="text" size="small" aria-label="新建标签页" onClick={() => void window.browser.createTab()}>+</Button></Tooltip>
         </div>
         <div className="pure-right-browser-toolbar">
-          <Button type="text" size="small" icon={<ArrowLeftOutlined />} disabled={!currentTab?.canGoBack} onClick={() => currentTab && void window.browser.goBack(currentTab.id)} />
-          <Button type="text" size="small" icon={<ArrowRightOutlined />} disabled={!currentTab?.canGoForward} onClick={() => currentTab && void window.browser.goForward(currentTab.id)} />
-          <Button type="text" size="small" icon={<ReloadOutlined />} onClick={() => currentTab && void window.browser.reload(currentTab.id)} />
+          <Button type="text" size="small" icon={<ArrowLeftOutlined />} aria-label="后退" disabled={!currentTab?.canGoBack} onClick={() => currentTab && void window.browser.goBack(currentTab.id)} />
+          <Button type="text" size="small" icon={<ArrowRightOutlined />} aria-label="前进" disabled={!currentTab?.canGoForward} onClick={() => currentTab && void window.browser.goForward(currentTab.id)} />
+          <Button type="text" size="small" icon={<ReloadOutlined />} aria-label="刷新" onClick={() => currentTab && void window.browser.reload(currentTab.id)} />
           <form onSubmit={event => { event.preventDefault(); navigate(); }}>
-            <Input size="small" value={address} onChange={event => setAddress(event.target.value)} placeholder="Search or enter a web address" />
+            <Input size="small" value={address} onChange={event => setAddress(event.target.value)} placeholder="Search or enter a web address" aria-label="搜索或输入网址" />
           </form>
         </div>
       </div>
@@ -178,7 +183,9 @@ export default function PureAgentRightPanel({ snapshot, browserState, activeTab,
         <div className="pure-result-meta">{item.kind === "error" ? "错误" : "Agent 结果"} · {new Date(item.createdAt).toLocaleString()}</div>
         {item.kind === "assistant" ? <XMarkdown content={item.content} components={markdownComponents} escapeRawHtml /> : item.kind === "a2ui" ? <AgentA2UICard content={item.content} /> : <pre>{item.content}</pre>}
       </article>) : <Empty description="完成任务后，Agent 的结果会显示在这里" />}
-      <A2UIV1Canvas key={task?.id ?? "no-task"} taskId={task?.id} messages={a2uiV1Messages} onRendererMessage={onA2UIRendererMessage} />
+      <ErrorBoundary title="A2UI 界面渲染失败"><Suspense fallback={null}>
+        <A2UIV1Canvas key={task?.id ?? "no-task"} taskId={task?.id} messages={a2uiV1Messages} onRendererMessage={onA2UIRendererMessage} />
+      </Suspense></ErrorBoundary>
     </div>}
   </aside>;
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, App as AntApp, Button, Dropdown, Popconfirm, Tag, message, Tooltip } from "antd";
 import { FolderOpenOutlined, HistoryOutlined, LinkOutlined, MoreOutlined, PaperClipOutlined, SettingOutlined } from "@ant-design/icons";
 
@@ -7,9 +7,10 @@ import type { ThoughtChainItemType } from "@ant-design/x";
 import XMarkdown from "@ant-design/x-markdown";
 import { markdownComponents } from "./MarkdownLink";
 import AgentA2UICard from "./components/AgentA2UICard";
-import A2UIV1Canvas from "./a2ui/A2UIV1Canvas";
-import type { RendererToAgentMessage } from "./a2ui/A2UIV1Canvas";
-import type { AgentSessionItem, AgentSettings, CopilotEvent, WorkspaceProject } from "../shared/types";
+import ErrorBoundary from "./ErrorBoundary";
+
+const A2UIV1Canvas = lazy(() => import("./a2ui/A2UIV1Canvas"));
+import type { AgentSessionItem, AgentSettings, CopilotEvent, RendererToAgentMessage, WorkspaceProject } from "../shared/types";
 
 type ChatItem = AgentSessionItem & { streaming?: boolean };
 type AgentPanelMode = "sidepanel" | "pure";
@@ -94,10 +95,12 @@ const bubbleRoles = {
     placement: "start" as const,
     variant: "outlined" as const,
     shape: "corner" as const,
-    contentRender: (content: string) => <AgentA2UICard content={content} onAction={(payload) => {
-      const handler = data.extraInfo?.onAction;
-      if (typeof handler === "function") handler(payload);
-    }} />,
+    contentRender: (content: string) => <ErrorBoundary title="Agent 卡片渲染失败">
+      <AgentA2UICard content={content} onAction={(payload) => {
+        const handler = data.extraInfo?.onAction;
+        if (typeof handler === "function") handler(payload);
+      }} />
+    </ErrorBoundary>,
   }),
   error: {
     placement: "start" as const,
@@ -138,12 +141,7 @@ export default function AgentPanel({ onClose, onDock, onFloat, onDragState, onMa
   const latestItems = useRef<ChatItem[]>([]);
   const loadedTaskId = useRef<string | undefined>(undefined);
   const sessionReadyRef = useRef(false);
-
-  const refreshStatus = async () => {
-    const result = await window.browser.copilotStatus();
-    setStatus(result.status);
-    setStatusMessage(result.message ?? "");
-  };
+  const sendRef = useRef<(value: string) => Promise<void>>(async () => undefined);
 
   useEffect(() => {
     let cancelled = false;
@@ -152,114 +150,152 @@ export default function AgentPanel({ onClose, onDock, onFloat, onDragState, onMa
     let eventsReady = false;
     const queuedEvents: CopilotEvent[] = [];
     let unsubscribeEvents: () => void = () => undefined;
-    void window.browser.getWorkspaceProject().then((workspace) => { if (!cancelled) setWorkspaceProject(workspace); }).catch(() => undefined);
+
+    const refreshStatus = async () => {
+      try {
+        const result = await window.browser.copilotStatus();
+        if (!cancelled) {
+          setStatus(result.status);
+          setStatusMessage(result.message ?? "");
+        }
+      } catch { /* keep the previous status */ }
+    };
+    void refreshStatus();
+
+    void window.browser.getWorkspaceProject().then((workspace) => {
+      if (!cancelled) setWorkspaceProject(workspace);
+    }).catch(() => undefined);
+
     const unsubscribeProject = window.browser.onWorkspaceProjectUpdated((workspace) => {
+      if (cancelled) return;
       setWorkspaceProject(workspace);
-      void window.browser.agentLoadSession(taskId).then((saved) => { if (!cancelled) setItems(saved); }).catch(() => undefined);
+      void window.browser.agentLoadSession(taskId).then((saved) => {
+        if (!cancelled && loadedTaskId.current === taskId) setItems(saved);
+      }).catch(() => undefined);
     });
+
+    const finalizeThinking = (next: ChatItem[]) => {
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        if (next[i].kind === "thinking" && next[i].streaming) {
+          next[i] = { ...next[i], streaming: false };
+          break;
+        }
+      }
+    };
+
     const processCopilotEvent = (event: CopilotEvent) => {
-        if (event.taskId && taskId && event.taskId !== taskId) return;
-        const finalizeThinking = (next: ChatItem[]) => {
-          for (let i = next.length - 1; i >= 0; i -= 1) {
-            if (next[i].kind === "thinking" && next[i].streaming) {
-              next[i] = { ...next[i], streaming: false };
-              break;
-            }
-          }
-        };
-        if (event.type === "status" && event.status) {
+      if (cancelled || !eventsReady) return;
+      if (event.taskId && taskId && event.taskId !== taskId) return;
+      switch (event.type) {
+        case "status":
           setStatus(event.status);
           if (event.status === "starting") setLoading(true);
           else if (event.status === "ready" || event.status === "unauthenticated") setLoading(false);
-        }
-        if (event.type === "thinking" && event.text) {
+          break;
+        case "thinking": {
           const thinkingText = event.text;
+          if (!thinkingText) break;
           setItems((current) => {
-          const next = [...current];
-          let index = -1;
-          for (let i = next.length - 1; i >= 0; i -= 1) {
-            if (next[i].kind === "thinking" && next[i].streaming) { index = i; break; }
-          }
-          if (index >= 0 && event.streaming) {
-            next[index] = { ...next[index], content: next[index].content + thinkingText };
-          } else if (index >= 0) {
-            next[index] = { ...next[index], content: thinkingText, streaming: false };
-          } else {
-            next.push({ id: crypto.randomUUID(), kind: "thinking", content: thinkingText, createdAt: Date.now(), streaming: event.streaming === true });
-          }
-          return next;
+            const next = [...current];
+            let index = -1;
+            for (let i = next.length - 1; i >= 0; i -= 1) {
+              if (next[i].kind === "thinking" && next[i].streaming) { index = i; break; }
+            }
+            if (index >= 0 && event.streaming) {
+              next[index] = { ...next[index], content: next[index].content + thinkingText };
+            } else if (index >= 0) {
+              next[index] = { ...next[index], content: thinkingText, streaming: false };
+            } else {
+              next.push({ id: crypto.randomUUID(), kind: "thinking", content: thinkingText, createdAt: Date.now(), streaming: event.streaming === true });
+            }
+            return next;
           });
+          break;
         }
-        if (event.type === "delta" && event.text) setItems((current) => {
-          const next = [...current];
-          finalizeThinking(next);
-          const last = next[next.length - 1];
-          if (last?.kind === "assistant" && last.streaming) {
-            next[next.length - 1] = { ...last, content: last.content + event.text };
-          } else {
-            next.push({ id: crypto.randomUUID(), kind: "assistant", content: event.text ?? "", createdAt: Date.now(), streaming: true });
-          }
-          return next;
-        });
-        if (event.type === "interaction" && event.text) {
+        case "delta":
+          setItems((current) => {
+            const next = [...current];
+            finalizeThinking(next);
+            const last = next[next.length - 1];
+            const chunk = event.text;
+            if (last?.kind === "assistant" && last.streaming) {
+              next[next.length - 1] = { ...last, content: last.content + chunk };
+            } else {
+              next.push({ id: crypto.randomUUID(), kind: "assistant", content: chunk, createdAt: Date.now(), streaming: true });
+            }
+            return next;
+          });
+          break;
+        case "interaction":
           setItems((current) => {
             if (event.interactionId && current.some(item => item.id === event.interactionId)) return current;
             return [...current, {
               id: event.interactionId ?? crypto.randomUUID(),
               kind: "interaction",
-              content: event.text ?? "",
+              content: event.text,
               createdAt: event.timestamp ?? Date.now(),
             }];
           });
-        }
-        if (event.type === "a2ui" && event.text) {
-          setItems((current) => [...current, { id: crypto.randomUUID(), kind: "a2ui", content: event.text ?? "", createdAt: Date.now() }]);
-        }
-        if (event.type === "message" && event.text) setItems((current) => {
-          const next = [...current];
-          finalizeThinking(next);
-          const last = next[next.length - 1];
-          if (last?.kind === "assistant") {
-            next[next.length - 1] = { ...last, content: event.text ?? last.content, streaming: false };
-          } else {
-            next.push({ id: crypto.randomUUID(), kind: "assistant", content: event.text ?? "", createdAt: Date.now() });
-          }
-          return next;
-        });
-        if (event.type === "tool") setItems((current) => {
-          const next = [...current];
+          break;
+        case "a2ui":
+          setItems((current) => [...current, { id: crypto.randomUUID(), kind: "a2ui", content: event.text, createdAt: Date.now() }]);
+          break;
+        case "a2ui-v1":
+          setItems((current) => [...current, {
+            id: crypto.randomUUID(), kind: "a2ui-v1", content: event.text, createdAt: Date.now(),
+          }]);
+          break;
+        case "message":
+          setItems((current) => {
+            const next = [...current];
+            finalizeThinking(next);
+            const last = next[next.length - 1];
+            if (last?.kind === "assistant") {
+              next[next.length - 1] = { ...last, content: event.text, streaming: false };
+            } else {
+              next.push({ id: crypto.randomUUID(), kind: "assistant", content: event.text, createdAt: Date.now() });
+            }
+            return next;
+          });
+          break;
+        case "tool": {
           const id = event.toolId ?? crypto.randomUUID();
-          const createdAt = Date.now();
-          const state = event.toolState === "running" || event.toolState === "error" ? event.toolState : "done";
-          const toolItem: ChatItem = {
-            id,
-            kind: "tool",
-            content: event.toolDetail ?? "",
-            toolName: event.toolName ?? "Tool",
-            toolState: state,
-            createdAt,
-          };
-          const index = next.findIndex((item) => item.id === id);
-          if (index >= 0) next[index] = { ...toolItem, createdAt: next[index].createdAt };
-          else next.push(toolItem);
-          return next;
-        });
-        if (event.type === "done") {
+          setItems((current) => {
+            const next = [...current];
+            const state = event.toolState === "running" || event.toolState === "error" ? event.toolState : "done";
+            const toolItem: ChatItem = {
+              id,
+              kind: "tool",
+              content: event.toolDetail ?? "",
+              toolName: event.toolName,
+              toolState: state,
+              createdAt: Date.now(),
+            };
+            const index = next.findIndex((item) => item.id === id);
+            if (index >= 0) next[index] = { ...toolItem, createdAt: next[index].createdAt };
+            else next.push(toolItem);
+            return next;
+          });
+          break;
+        }
+        case "done":
           setLoading(false);
           setStatus("ready");
           setItems((current) => current.map((item) => item.streaming ? { ...item, streaming: false } : item));
-        }
-        if (event.type === "error") {
+          break;
+        case "error":
           setLoading(false);
           setStatus("error");
           setItems((current) => [
             ...current.map((item) => item.streaming ? { ...item, streaming: false } : item),
-            { id: crypto.randomUUID(), kind: "error", content: event.text ?? "Request failed.", createdAt: Date.now() },
+            { id: crypto.randomUUID(), kind: "error", content: event.text, createdAt: Date.now() },
           ]);
-        }
-      };
+          break;
+      }
+    };
+
     unsubscribeEvents = window.browser.onCopilotEvent((event: CopilotEvent) => {
-      if (event.taskId !== taskId) return;
+      if (cancelled || event.taskId !== taskId) return;
       if (!eventsReady) {
         queuedEvents.push(event);
         return;
@@ -268,12 +304,10 @@ export default function AgentPanel({ onClose, onDock, onFloat, onDragState, onMa
     });
     void (async () => {
       try {
-        if (typeof window.browser.agentLoadSession === "function") {
-          const saved = await window.browser.agentLoadSession(taskId);
-          if (!cancelled && saved.length) setItems(saved);
-        }
+        const saved = await window.browser.agentLoadSession(taskId);
+        if (!cancelled && saved.length) setItems(saved);
       } catch {
-        // A missing or unreadable session file starts an empty conversation.
+        // A missing or unreadable session starts an empty conversation.
       }
       if (cancelled) return;
       loadedTaskId.current = taskId;
@@ -281,15 +315,24 @@ export default function AgentPanel({ onClose, onDock, onFloat, onDragState, onMa
       for (const event of queuedEvents.splice(0)) processCopilotEvent(event);
       setSessionReady(true);
     })();
-    const unsubscribeSettings = window.browser.onAgentSettingsUpdated((saved) => { setSettings(saved); void refreshStatus(); });
+    const unsubscribeSettings = window.browser.onAgentSettingsUpdated((saved) => {
+      if (cancelled) return;
+      setSettings(saved);
+      void refreshStatus();
+    });
     void Promise.all([window.browser.agentGetSettings(), window.browser.copilotStatus()])
-      .then(([saved, result]) => { setSettings(saved); setStatus(result.status); setStatusMessage(result.message ?? ""); })
-      .catch(() => setStatus("error"));
+      .then(([saved, result]) => {
+        if (cancelled) return;
+        setSettings(saved);
+        setStatus(result.status);
+        setStatusMessage(result.message ?? "");
+      })
+      .catch(() => { if (!cancelled) setStatus("error"); });
     return () => { cancelled = true; eventsReady = false; unsubscribeEvents(); unsubscribeProject(); unsubscribeSettings(); };
   }, [taskId]);
 
   useEffect(() => {
-    if (!sessionReady || loading || loadedTaskId.current !== taskId || typeof window.browser.agentSaveSession !== "function") return;
+    if (!sessionReady || loading || loadedTaskId.current !== taskId) return;
     const timer = setTimeout(() => {
       void window.browser.agentSaveSession(toSessionItems(items), taskId).catch(() => undefined);
     }, SESSION_SAVE_DELAY_MS);
@@ -300,7 +343,7 @@ export default function AgentPanel({ onClose, onDock, onFloat, onDragState, onMa
   useEffect(() => { sessionReadyRef.current = sessionReady; }, [sessionReady]);
   useEffect(() => { loadingRef.current = loading; }, [loading]);
   useEffect(() => () => {
-    if (loadingRef.current || !sessionReadyRef.current || loadedTaskId.current !== taskId || typeof window.browser.agentSaveSession !== "function") return;
+    if (loadingRef.current || !sessionReadyRef.current || loadedTaskId.current !== taskId) return;
     void window.browser.agentSaveSession(toSessionItems(latestItems.current), taskId).catch(() => undefined);
   }, [taskId]);
 
@@ -323,7 +366,6 @@ export default function AgentPanel({ onClose, onDock, onFloat, onDragState, onMa
 
   const pickFiles = async () => {
     try {
-      if (typeof window.browser.agentPickFiles !== "function") return;
       const files = await window.browser.agentPickFiles();
       if (files.length) setAttachments((current) => [...new Set([...current, ...files])].slice(0, 20));
       setSenderPanel("files");
@@ -341,7 +383,7 @@ export default function AgentPanel({ onClose, onDock, onFloat, onDragState, onMa
 
   const clearSession = async () => {
     try {
-      if (typeof window.browser.agentClearSession === "function") await window.browser.agentClearSession(taskId);
+      await window.browser.agentClearSession(taskId);
       setItems([]);
     } catch (error) {
       message.error(error instanceof Error ? error.message : String(error));
@@ -370,6 +412,8 @@ export default function AgentPanel({ onClose, onDock, onFloat, onDragState, onMa
     }
     catch (error) { setLoading(false); message.error(error instanceof Error ? error.message : String(error)); }
   };
+
+  useEffect(() => { sendRef.current = send; }, [send]);
 
   const providerName = settings.provider === "copilot" ? "GitHub Copilot CLI" : "CodeBuddy CLI";
   const modelName = settings.provider === "copilot" ? settings.copilotModel : settings.codebuddyModel;
@@ -444,7 +488,7 @@ export default function AgentPanel({ onClose, onDock, onFloat, onDragState, onMa
           streaming: item.streaming === true,
           ...(item.kind === "a2ui" ? {
             onAction: (payload: unknown) => {
-              void send("A2UI 交互事件：" + JSON.stringify(payload) + "。请根据用户的交互继续分析或更新卡片。");
+              void sendRef.current("A2UI 交互事件：" + JSON.stringify(payload) + "。请根据用户的交互继续分析或更新卡片。");
             },
           } : {}),
         },
@@ -453,7 +497,7 @@ export default function AgentPanel({ onClose, onDock, onFloat, onDragState, onMa
     }
     flushChain();
     return result;
-  }, [items, send]);
+  }, [items]);
 
   return <aside className="agent-panel">
     <header className="agent-panel-header">
@@ -493,7 +537,9 @@ export default function AgentPanel({ onClose, onDock, onFloat, onDragState, onMa
     {settings.provider === "codebuddy" && status !== "ready" && items.length === 0 && <Alert type="info" showIcon message="CodeBuddy 使用本机 CLI 登录态" description={<div>在系统终端运行 <code>codebuddy</code>，按 CLI 提示完成登录，并确认账号有可用模型权限。首次请求会实际验证认证和模型可用性。</div>} />}
     <div className="agent-messages">
       <Bubble.List role={bubbleRoles} autoScroll items={renderItems} />
-      <A2UIV1Canvas key={taskId ?? "no-task"} taskId={taskId} messages={a2uiV1Messages} onRendererMessage={onA2UIRendererMessage} />
+      <Suspense fallback={null}>
+        <A2UIV1Canvas key={taskId ?? "no-task"} taskId={taskId} messages={a2uiV1Messages} onRendererMessage={onA2UIRendererMessage} />
+      </Suspense>
     </div>
     <div className="agent-composer">
       <Sender rootClassName="agent-sender" value={input} onChange={setInput} submitType="enter"

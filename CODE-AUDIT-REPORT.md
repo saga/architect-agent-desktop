@@ -222,3 +222,20 @@
 | ARC-08 Copilot 竞态 | `send()` 跟踪 `activeRequest` 并在每个 `await` 后复检 generation；`sendCopilot` 在记忆上下文解析后、系统提示构建后双重检查 generation 与 session identity，杜绝向已停会话发送；CodeBuddy 在记忆解析后与每步 query 前检查 abort 信号；`stopCopilotSession` 串行化防并发重复停机；`stop()` 取消后有界等待在途请求真正收敛（5s）再返回 | `copilot.ts` `send/sendCopilot/sendCodeBuddy/stop` |
 
 未在本轮处理（仍按 §2 登记表跟进）：SEC-01~SEC-14 全部安全项（含 SEC-05 CodeBuddy `bypassPermissions` 待验证语义）、UI/ENG/DEP/DOC/CI 项、以及 ARC-09~ARC-14。ARC-01 的完整 `bootstrap()` 延迟加载未做——当前为"锁+崩溃处理前置、重复实例零接触退出、启动写不中断启动"的等价收口，模块顶层状态加载仍在锁后同步执行（锁持有者为唯一实例，无竞态）；如后续拆分 `index.ts`（路线图 P2-13），建议一并迁入 `bootstrap()`。
+
+## 附录：渲染层（UI）修复记录（2026-12-17）
+
+§2.3 的 UI-01~UI-08 已全部落地。验证：`npm run typecheck` ✅（同时修掉基线遗留的 MemoryManager 接口签名错误）、Vitest **45 文件 / 320 用例全过**（新增 7 例）、`npm run build` ✅、layout 19/19 ✅、两个 Electron 集成 ✅。
+
+| ID | 修复内容 | 关键位置 |
+|---|---|---|
+| UI-01 | 根窗口、A2UI v0/v1 卡片、各图表实现均接入 `ErrorBoundary`；`sanitizeEChartsOption` 失败返回错误态并在 JSON 序列化前先拒绝函数值（避免 `JSON.stringify` 丢掉回调后误放行） | `main.tsx`、`AgentA2UICard.tsx`、`A2UIV1Canvas.tsx`、`finance-renderer-catalog.tsx`、`chart-option-sanitize.ts` |
+| UI-02 | 三个窗口入口按查询参数懒加载；A2UI 画布、G6/X6、ECharts、Ant Charts 按需加载；`manualChunks` 拆出 `antd`/`react`/`a2ui`/`graphs`/`charts-echarts`/`charts-ant` | `main.tsx`、`AgentPanel.tsx`、`PureAgentRightPanel.tsx`、`FinanceChart.tsx`、`vite.config.ts` |
+| UI-03 | v0 卡片改走共享命令校验器 + 预解析字节上限；v1 消息增加 1 MB/条上限；`as never` 改为 `BoxProps` 类型化组件表；catalog 注册移出渲染路径 | `AgentA2UICard.tsx`、`A2UIV1Canvas.tsx` |
+| UI-04 | App/AgentPanel 初始快照与事件回调全部加卸载守卫；SessionExplorer 列表与详情各自加 in-flight 去重并合并手动刷新逻辑；ProactiveInbox 保存失败回滚并忽略过期响应；ExpertManager 用 dirty 标记保护未保存编辑 | `App.tsx`、`AgentPanel.tsx`、`SessionExplorer.tsx`、`ProactiveInbox.tsx`、`ExpertManager.tsx` |
+| UI-05 | trace IPC 接入运行时解析器；`BROWSER_API_VERSION` 握手不匹配时显示错误而非静默降级；`CopilotEvent` 判别联合 + `switch` 收窄；A2UI 回传消息使用共享类型 | `main.tsx`、`SessionExplorer.tsx`、`AgentPanel.tsx`、`shared/agent-trace.ts` |
+| UI-06 | ref 写入移入 effect；A2UI processor 改用 state 替换而非 `generation↔useMemo` 循环；消息列表不再依赖非稳定的 `send`；`useMemo` 依赖改为具体字段 | `A2UIV1Canvas.tsx`、`KnowledgeGraph.tsx`、`AgentPanel.tsx`、`FinanceChart.tsx`、`PureAgentRightPanel.tsx` |
+| UI-07 | Markdown 链接渲染期校验 href；外部链接与远程图片分别复用 `isSafeExternalUrl`/`safeRemoteImageUrl`；favicon 使用白名单校验 | `MarkdownLink.tsx`、`MemoryManager.tsx`、`ContextDebugger.tsx`、`App.tsx` |
+| UI-08 | `<html lang="zh-CN">`；主/Pure 分栏补键盘操作与 `aria-valuemin/max/now`；标签关闭拆成独立按钮并补 aria；图标按钮补标签；图表补文本替代 | `index.html`、`App.tsx`、`PureAgentWorkspace.tsx`、`PureAgentRightPanel.tsx`、`FinanceChart.tsx` |
+
+构建产物：入口 `index` 3.1 kB、App 95 kB、三个窗口/图表/画布均为独立 chunk；`antd` 主 chunk 2.97 MB（gzip 903 kB）仍是最大单块，继续拆分需引入按需 Ant Design 组件导入，代价是改动面较大。SEC/ENG/DEP/DOC/CI 与 ARC-09~ARC-14 仍按 §2 登记表跟进。

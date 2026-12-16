@@ -7,6 +7,7 @@ import { Bubble } from '@ant-design/x';
 import type { ContextCompaction, ContextEvent, ContextMessage, ContextRun, ContextSession, ContextSnapshot, ContentPart, ToolCallNode } from './model.js';
 import { analyzeCompaction, buildContextTimeline, buildToolCallGraph } from './session.js';
 import { diffContext } from './diff.js';
+import { safeRemoteImageUrl } from '../url-safety';
 
 const { Text, Paragraph } = Typography;
 type DataNode = { key: string; title: React.ReactNode; children?: DataNode[] };
@@ -14,7 +15,10 @@ const json = (value: unknown): string => { try { return JSON.stringify(value, nu
 function PartView({ part }: { part: ContentPart }) {
   if (part.kind === 'text') return <Paragraph style={{ whiteSpace: 'pre-wrap', marginBottom: 0 }}>{part.text}</Paragraph>;
   if (part.kind === 'thinking') return <Collapse size="small" items={[{ key: 'thinking', label: 'Thinking / reasoning block', children: <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: 0 }}>{part.text}</pre> }]} />;
-  if (part.kind === 'image') return <Space direction="vertical"><Text type="secondary">Image · {part.mediaType ?? 'unknown media type'}{part.detail ? ' · ' + part.detail : ''}</Text>{part.url?.startsWith('http') ? <img src={part.url} alt={part.alt ?? 'Prompt image'} style={{ maxWidth: '100%', maxHeight: 320, objectFit: 'contain' }} /> : <Text code>{part.url ? '[inline image data]' : '[image payload not rendered]'}</Text>}</Space>;
+  if (part.kind === 'image') {
+    const imageUrl = safeRemoteImageUrl(part.url ?? undefined);
+    return <Space direction="vertical"><Text type="secondary">Image · {part.mediaType ?? 'unknown media type'}{part.detail ? ' · ' + part.detail : ''}</Text>{imageUrl ? <img src={imageUrl} alt={part.alt ?? 'Prompt image'} style={{ maxWidth: '100%', maxHeight: 320, objectFit: 'contain' }} /> : <Text code>{part.url ? '[image payload not rendered]' : '[image payload not provided]'}</Text>}</Space>;
+  }
   if (part.kind === 'tool-call') return <Card size="small" title={<Space><Tag color="blue">Tool call</Tag><Text strong>{part.name}</Text></Space>}><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: 0 }}>{json(part.arguments)}</pre></Card>;
   if (part.kind === 'tool-result') return <Card size="small" title={<Space><Tag color={part.isError ? 'red' : 'green'}>Tool result</Tag><Text>{part.name ?? part.toolCallId ?? 'Tool output'}</Text></Space>}><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: 0 }}>{json(part.content)}</pre></Card>;
   if (part.kind === 'refusal') return <Alert type="warning" showIcon message="Refusal" description={part.text} />;

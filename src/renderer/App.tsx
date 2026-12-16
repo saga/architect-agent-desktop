@@ -5,6 +5,7 @@ import AgentPanel from "./AgentPanel";
 import PureAgentWorkspace from "./PureAgentWorkspace";
 import { Button, message } from "antd";
 import { RobotOutlined } from "@ant-design/icons";
+import { safeFaviconUrl } from "./tab-title";
 
 const EMPTY_STATE: BrowserState = { tabs: [], activeTabId: null };
 const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
@@ -51,7 +52,10 @@ function App() {
   );
 
   useEffect(() => {
-    void window.browser.getWorkspaceDocument().then(setWorkspaceDocument).catch((error: unknown) => console.error("Unable to load workspace document", error));
+    let cancelled = false;
+    void window.browser.getWorkspaceDocument().then((document) => {
+      if (!cancelled) setWorkspaceDocument(document);
+    }).catch((error: unknown) => console.error("Unable to load workspace document", error));
     const unsubscribeState = window.browser.onState(setBrowserState);
     const unsubscribeFocus = window.browser.onFocusAddress(() => {
       addressRef.current?.focus();
@@ -64,6 +68,7 @@ function App() {
     const unsubscribeDownload = window.browser.onDownload(setLatestDownload);
     let receivedWorkspaceUpdate = false;
     const applyAgentWorkspaceSnapshot = (snapshot: AgentWorkspaceSnapshot) => {
+      if (cancelled) return;
       receivedWorkspaceUpdate = true;
       setAgentWorkspacePreferences(snapshot.preferences);
       setActiveAgentTaskId(snapshot.activeTaskId || undefined);
@@ -81,26 +86,31 @@ function App() {
           const next = activateWorkspaceTab(document, group.id, target);
           const visible = setWorkspacePanelVisibility(setWorkspacePanelVisibility(next, "browser", target === "browser"), "agent", target === "agent");
           const saved = await window.browser.saveWorkspaceDocument(visible);
-          setWorkspaceDocument(saved);
+          if (!cancelled) setWorkspaceDocument(saved);
           return;
         }
         const layout = getWorkspacePanelLayout(document, "agent", "browser");
         if (!layout.visible) {
           await window.browser.redockAgentPanel();
-          setWorkspaceDocument(await window.browser.getWorkspaceDocument());
+          const docked = await window.browser.getWorkspaceDocument();
+          if (!cancelled) setWorkspaceDocument(docked);
           return;
         }
-        setWorkspaceDocument(await window.browser.saveWorkspaceDocument(
+        const hidden = await window.browser.saveWorkspaceDocument(
           setWorkspacePanelVisibility(document, "agent", false),
-        ));
+        );
+        if (!cancelled) setWorkspaceDocument(hidden);
       }).catch((error: unknown) => console.error("Unable to toggle Agent panel", error));
     });
 
-    void window.browser.getState().then(setBrowserState).catch((error: unknown) => {
+    void window.browser.getState().then((state) => {
+      if (!cancelled) setBrowserState(state);
+    }).catch((error: unknown) => {
       console.error("Unable to load browser state", error);
     });
 
     return () => {
+      cancelled = true;
       unsubscribeState();
       unsubscribeFocus();
       unsubscribeFind();
@@ -276,39 +286,23 @@ function App() {
       <div className="browser-workspace" ref={browserWorkspaceRef} style={browserPlacement}>
       <div className={"browser-chrome" + (IS_MAC ? " is-mac" : "")} ref={chromeRef}>
         <div className="tab-strip">
-          <div className="tabs">
+          <div className="tabs" role="list" aria-label="浏览器标签">
             {browserState.tabs.map((tab) => (
-              <div
-                className={"tab" + (tab.id === browserState.activeTabId ? " active" : "")}
-                key={tab.id}
-                onMouseDown={() => void window.browser.activateTab(tab.id)}
-                title={displayTitle(tab)}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    void window.browser.activateTab(tab.id);
-                  }
-                }}
-              >
-                <span className="tab-favicon">
-                  {tab.favicon ? <img src={tab.favicon} alt="" /> : <span className="globe-mark">◎</span>}
-                </span>
-                <span className="tab-title">{displayTitle(tab)}</span>
-                {tab.isLoading && <span className="tab-loading" aria-label="Loading" />}
-                <button
-                  className="tab-close"
-                  type="button"
-                  aria-label={"Close " + displayTitle(tab)}
-                  onMouseDown={(event) => event.stopPropagation()}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    void window.browser.closeTab(tab.id);
-                  }}
-                >
-                  ×
+              <div className={"tab" + (tab.id === browserState.activeTabId ? " active" : "")}
+                key={tab.id} role="listitem">
+                <button type="button" className="tab-activate" title={displayTitle(tab)}
+                  aria-label={"切换到 " + displayTitle(tab)}
+                  aria-current={tab.id === browserState.activeTabId ? "page" : undefined}
+                  onClick={() => void window.browser.activateTab(tab.id)}>
+                  <span className="tab-favicon">
+                    {safeFaviconUrl(tab.favicon) ? <img src={safeFaviconUrl(tab.favicon)} alt="" /> : <span className="globe-mark">◎</span>}
+                  </span>
+                  <span className="tab-title">{displayTitle(tab)}</span>
+                  {tab.isLoading && <span className="tab-loading" aria-label="加载中" />}
                 </button>
+                <button className="tab-close" type="button"
+                  aria-label={"关闭 " + displayTitle(tab)} title={"关闭 " + displayTitle(tab)}
+                  onClick={() => void window.browser.closeTab(tab.id)}>×</button>
               </div>
             ))}
           </div>
@@ -446,7 +440,7 @@ function App() {
         )}
       </div>
       </div>
-      {agentOpen && !groupedWorkspace && <div className={"workspace-splitter" + (horizontalDock ? " vertical" : " horizontal")} style={splitterPlacement} role="separator" aria-orientation={horizontalDock ? "vertical" : "horizontal"} aria-label="Resize Agent panel" tabIndex={0}
+      {agentOpen && !groupedWorkspace && <div className={"workspace-splitter" + (horizontalDock ? " vertical" : " horizontal")} style={splitterPlacement} role="separator" aria-orientation={horizontalDock ? "vertical" : "horizontal"} aria-label="调整 Agent 面板宽度" aria-valuemin={280} aria-valuemax={720} aria-valuenow={agentWidth} tabIndex={0}
         onPointerDown={onSplitterPointerDown} onPointerMove={onSplitterPointerMove} onPointerUp={onSplitterPointerUp} onPointerCancel={onSplitterPointerUp}
         onKeyDown={(event) => { const keys = horizontalDock ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"]; if (keys.includes(event.key)) { event.preventDefault(); const increase = agentPosition === "left" || agentPosition === "top" ? (event.key === "ArrowRight" || event.key === "ArrowDown") : (event.key === "ArrowLeft" || event.key === "ArrowUp"); const next = Math.max(280, Math.min(720, agentWidth + (increase ? 16 : -16))); setAgentWidth(next); saveAgentPanelWidth(next); } }} />}
       {agentOpen && !groupedWorkspace && <div className="agent-panel-slot" style={agentPlacement}><AgentPanel

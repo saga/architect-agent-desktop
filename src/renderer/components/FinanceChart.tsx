@@ -1,8 +1,7 @@
-import { useMemo } from "react";
-import { Alert, Typography } from "antd";
-import {
-  Area, Bar, Column, DualAxes, Line, Pie, Radar, Rose, Sankey, Scatter, Treemap, Waterfall,
-} from "@ant-design/charts";
+import { useEffect, useMemo, useState, type ComponentType } from "react";
+import { Alert, Spin, Typography } from "antd";
+
+type ChartComponent = ComponentType<Record<string, unknown>>;
 
 export interface FinanceChartProps {
   chartType: string;
@@ -15,19 +14,21 @@ export interface FinanceChartProps {
   options?: unknown;
 }
 
-const chartComponents: Record<string, React.ComponentType<Record<string, unknown>>> = {
-  line: Line as React.ComponentType<Record<string, unknown>>,
-  area: Area as React.ComponentType<Record<string, unknown>>,
-  column: Column as React.ComponentType<Record<string, unknown>>,
-  bar: Bar as React.ComponentType<Record<string, unknown>>,
-  pie: Pie as React.ComponentType<Record<string, unknown>>,
-  dualAxes: DualAxes as React.ComponentType<Record<string, unknown>>,
-  scatter: Scatter as React.ComponentType<Record<string, unknown>>,
-  radar: Radar as React.ComponentType<Record<string, unknown>>,
-  rose: Rose as React.ComponentType<Record<string, unknown>>,
-  treemap: Treemap as React.ComponentType<Record<string, unknown>>,
-  waterfall: Waterfall as React.ComponentType<Record<string, unknown>>,
-  sankey: Sankey as React.ComponentType<Record<string, unknown>>,
+// @ant-design/charts bundles every supported chart type. Import it on demand
+// so the initial renderer payload does not carry the whole library.
+const chartLoaders: Record<string, () => Promise<ChartComponent>> = {
+  line: () => import("@ant-design/charts").then(m => m.Line as ChartComponent),
+  area: () => import("@ant-design/charts").then(m => m.Area as ChartComponent),
+  column: () => import("@ant-design/charts").then(m => m.Column as ChartComponent),
+  bar: () => import("@ant-design/charts").then(m => m.Bar as ChartComponent),
+  pie: () => import("@ant-design/charts").then(m => m.Pie as ChartComponent),
+  dualAxes: () => import("@ant-design/charts").then(m => m.DualAxes as ChartComponent),
+  scatter: () => import("@ant-design/charts").then(m => m.Scatter as ChartComponent),
+  radar: () => import("@ant-design/charts").then(m => m.Radar as ChartComponent),
+  rose: () => import("@ant-design/charts").then(m => m.Rose as ChartComponent),
+  treemap: () => import("@ant-design/charts").then(m => m.Treemap as ChartComponent),
+  waterfall: () => import("@ant-design/charts").then(m => m.Waterfall as ChartComponent),
+  sankey: () => import("@ant-design/charts").then(m => m.Sankey as ChartComponent),
 };
 
 const HEIGHT_MIN = 180;
@@ -39,7 +40,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const BLOCKED_OPTION_KEYS = /^(on[a-z0-9_]*|html|customcontent|formatter|renderer|render|container|data|width|height|autofit|animation|plugin|callback)$/i;
-const UNSAFE_OPTION_TEXT = new RegExp("javascript\\s*:|data\\s*:|url\\s*\\(|<\\s*/?\\s*[a-z][^>]*>|\\bon[a-z]+\\s*=", "i");
+const UNSAFE_OPTION_TEXT = /javascript\s*:|data\s*:|url\s*\(|<\s*\/?\s*[a-z][^>]*>|\bon[a-z]+\s*=/i;
 
 function hasUnsafeChartOption(value: unknown, depth = 0): boolean {
   if (depth > 8) return true;
@@ -53,19 +54,19 @@ function hasUnsafeChartOption(value: unknown, depth = 0): boolean {
   );
 }
 
-export default function FinanceChart(props: FinanceChartProps) {
+export default function FinanceChart({ chartType, data, title, xField, yField, seriesField, height, options }: FinanceChartProps) {
   const config = useMemo(() => {
-    if (!Array.isArray(props.data) || props.data.length > MAX_DATA_POINTS) {
+    if (!Array.isArray(data) || data.length > MAX_DATA_POINTS) {
       return { error: "图表数据必须是数组，最多 20,000 个数据点。" };
     }
     try {
-      if (JSON.stringify(props.data).length > 1_000_000) return { error: "图表数据超过 1 MB，请先聚合或分页。" };
+      if (JSON.stringify(data).length > 1_000_000) return { error: "图表数据超过 1 MB，请先聚合或分页。" };
     } catch {
       return { error: "图表数据无法序列化。" };
     }
-    const Component = chartComponents[props.chartType];
-    if (!Component) return { error: "不支持的图表类型：" + props.chartType };
-    const rawOptions = isRecord(props.options) ? props.options : {};
+    const load = chartLoaders[chartType];
+    if (!load) return { error: "不支持的图表类型：" + chartType };
+    const rawOptions = isRecord(options) ? options : {};
     let optionsJson = "";
     try { optionsJson = JSON.stringify(rawOptions); } catch {
       return { error: "图表配置无法序列化。" };
@@ -74,25 +75,45 @@ export default function FinanceChart(props: FinanceChartProps) {
     if (hasUnsafeChartOption(rawOptions)) {
       return { error: "图表配置含有 HTML、回调或不安全字段，已拒绝渲染。" };
     }
-    const options = rawOptions;
-    const height = Math.max(HEIGHT_MIN, Math.min(HEIGHT_MAX, Number(props.height) || 340));
+    const chartHeight = Math.max(HEIGHT_MIN, Math.min(HEIGHT_MAX, Number(height) || 340));
     const base: Record<string, unknown> = {
-      ...options,
-      data: props.data,
-      height,
+      ...rawOptions,
+      data,
+      height: chartHeight,
       autoFit: true,
       animation: false,
     };
-    if (props.xField) base.xField = props.xField;
-    if (props.yField) base.yField = props.yField;
-    if (props.seriesField) base.colorField = props.seriesField;
-    return { Component, base };
-  }, [props]);
+    if (xField) base.xField = xField;
+    if (yField) base.yField = yField;
+    if (seriesField) base.colorField = seriesField;
+    return { base, load };
+  }, [chartType, data, height, options, xField, yField, seriesField]);
+
+  const [ChartComponent, setChartComponent] = useState<ChartComponent | null>(null);
+  const [loadError, setLoadError] = useState("");
+
+  useEffect(() => {
+    if ("error" in config) {
+      setChartComponent(null);
+      setLoadError("");
+      return;
+    }
+    let active = true;
+    setChartComponent(null);
+    setLoadError("");
+    void config.load().then(loaded => {
+      if (active) setChartComponent(() => loaded);
+    }).catch(() => {
+      if (active) setLoadError("图表组件加载失败，请稍后重试。");
+    });
+    return () => { active = false; };
+  }, [config]);
 
   if ("error" in config) return <Alert type="warning" showIcon message={config.error} />;
-  const Component = config.Component;
-  return <section className="agent-finance-chart" style={{ minWidth: 0, width: "100%" }}>
-    {props.title && <Typography.Title level={5} style={{ margin: "0 0 8px" }}>{props.title}</Typography.Title>}
-    <Component {...config.base} />
+  if (loadError) return <Alert type="error" showIcon message={loadError} />;
+  if (!ChartComponent) return <Spin size="small" />;
+  return <section className="agent-finance-chart" role="img" aria-label={title || "数据图表"} style={{ minWidth: 0, width: "100%" }}>
+    {title && <Typography.Title level={5} style={{ margin: "0 0 8px" }}>{title}</Typography.Title>}
+    <ChartComponent {...config.base} />
   </section>;
 }

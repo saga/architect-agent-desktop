@@ -1,40 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Checkbox, Drawer, Empty, Input, List, Spin, Tabs, Tag, Typography } from "antd";
 import { ReloadOutlined } from "@ant-design/icons";
-import type { AgentSessionItem } from "../shared/types";
+import type { AgentSessionItem, AgentTraceEvent, AgentTraceSession } from "../shared/types";
+import { parseAgentTraceEvents, parseAgentTraceSessions } from "../shared/agent-trace";
 import AgentTrajectory from "./AgentTrajectory";
 import { ContextDebugger, contextSessionsFromAgentEvents, type AgentTraceEventLike } from "./context-explorer";
 import { projectAgentTrajectory } from "./trajectory-projector";
-
-type TraceSession = {
-  id: string;
-  taskId?: string;
-  taskTitle?: string;
-  expertName?: string;
-  workspacePath?: string | null;
-  createdAt?: string;
-  updatedAt?: string;
-  messageCount?: number;
-  eventCount?: number;
-  lastMessagePreview?: string | null;
-  lastMessageKind?: string | null;
-  lastEventType?: string | null;
-};
-
-type TraceEvent = {
-  id: string;
-  sessionId: string;
-  traceId: string;
-  sequence: number;
-  timestamp: string;
-  workspacePath?: string | null;
-  provider?: string | null;
-  model?: string | null;
-  type: string;
-  status?: string | null;
-  payloadComplete?: boolean;
-  data?: unknown;
-};
 
 const { Text, Paragraph } = Typography;
 const VERBOSE_TYPES = new Set(["provider.message.delta", "provider.reasoning.delta", "provider.reasoning", "provider.codebuddy.event"]);
@@ -45,7 +16,7 @@ function record(value: unknown): Record<string, unknown> {
 
 function formatTime(value?: string | number, dateStyle: "short" | "long" = "short"): string {
   if (value === undefined || value === null || value === "") return "—";
-  const date = typeof value === "number" ? new Date(value) : new Date(value);
+  const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? String(value)
     : date.toLocaleString(undefined, dateStyle === "long"
@@ -58,8 +29,7 @@ function workspaceName(value?: string | null): string {
   return value.split(/[\\/]/).filter(Boolean).pop() || value;
 }
 
-function sessionTitle(item: TraceSession): string {
-  if (item.taskTitle?.trim()) return item.taskTitle;
+function sessionTitle(item: AgentTraceSession): string {
   return item.workspacePath ? workspaceName(item.workspacePath) + " · 历史会话" : "个人工作区 · 历史会话";
 }
 
@@ -87,14 +57,14 @@ function eventLabel(type?: string | null): string {
   return labels[type] ?? type;
 }
 
-function eventTitle(event: TraceEvent): string {
+function eventTitle(event: AgentTraceEvent): string {
   const data = record(event.data);
   if (typeof data.name === "string") return data.name;
   if (typeof data.toolName === "string") return data.toolName;
   return eventLabel(event.type);
 }
 
-function eventPreview(event: TraceEvent): string {
+function eventPreview(event: AgentTraceEvent): string {
   const data = record(event.data);
   const value = data.prompt ?? data.text ?? data.error ?? data.name ?? data.result ?? data.itemCount;
   if (typeof value === "string") return value.slice(0, 220);
@@ -116,9 +86,9 @@ export default function SessionExplorer({
   onClose = () => window.close(),
   standalone = false,
 }: { open?: boolean; onClose?: () => void; standalone?: boolean }) {
-  const [sessions, setSessions] = useState<TraceSession[]>([]);
+  const [sessions, setSessions] = useState<AgentTraceSession[]>([]);
   const [selectedId, setSelectedId] = useState("");
-  const [events, setEvents] = useState<TraceEvent[]>([]);
+  const [events, setEvents] = useState<AgentTraceEvent[]>([]);
   const [messages, setMessages] = useState<AgentSessionItem[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [loadingEvents, setLoadingEvents] = useState(false);
@@ -127,23 +97,68 @@ export default function SessionExplorer({
   const [includeVerbose, setIncludeVerbose] = useState(false);
   const [error, setError] = useState("");
 
-  const refreshSessions = async () => {
-    setLoadingSessions(true);
-    setError("");
-    try {
-      const rows = await window.browser.agentTraceListSessions() as TraceSession[];
-      setSessions(rows);
-      setSelectedId(current => rows.some(item => item.id === current) ? current : rows[0]?.id ?? "");
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setLoadingSessions(false);
+  const disposedRef = useRef(false);
+  const sessionsInFlight = useRef<Promise<void> | null>(null);
+  const activeSessionRef = useRef("");
+  const detailInFlight = useRef<{ id: string; promise: Promise<void> } | null>(null);
+
+  useEffect(() => {
+    disposedRef.current = false;
+    return () => { disposedRef.current = true; };
+  }, []);
+
+  useEffect(() => { activeSessionRef.current = selectedId; }, [selectedId]);
+
+  const refreshSessions = useCallback(async () => {
+    if (sessionsInFlight.current) return sessionsInFlight.current;
+    const request = (async () => {
+      setLoadingSessions(true);
+      setError("");
+      try {
+        const rows = parseAgentTraceSessions(await window.browser.agentTraceListSessions());
+        if (disposedRef.current) return;
+        setSessions(rows);
+        setSelectedId(current => rows.some(item => item.id === current) ? current : rows[0]?.id ?? "");
+      } catch (reason) {
+        if (!disposedRef.current) setError(reason instanceof Error ? reason.message : String(reason));
+      } finally {
+        if (!disposedRef.current) setLoadingSessions(false);
+      }
+    })();
+    sessionsInFlight.current = request;
+    try { await request; } finally { sessionsInFlight.current = null; }
+  }, []);
+
+  const loadDetail = useCallback(async (id: string) => {
+    if (detailInFlight.current?.id === id) return detailInFlight.current.promise;
+    const request = (async () => {
+      setLoadingEvents(true);
+      try {
+        const [eventRows, messageRows] = await Promise.all([
+          window.browser.agentTraceQuery({ sessionId: id, limit: 1000 }),
+          window.browser.agentTraceListSessionItems(id),
+        ]);
+        if (disposedRef.current || activeSessionRef.current !== id) return;
+        setEvents(parseAgentTraceEvents(eventRows));
+        setMessages(messageRows);
+        setError("");
+      } catch (reason) {
+        if (!disposedRef.current && activeSessionRef.current === id) {
+          setError(reason instanceof Error ? reason.message : String(reason));
+        }
+      } finally {
+        if (!disposedRef.current && activeSessionRef.current === id) setLoadingEvents(false);
+      }
+    })();
+    detailInFlight.current = { id, promise: request };
+    try { await request; } finally {
+      if (detailInFlight.current?.promise === request) detailInFlight.current = null;
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (open) void refreshSessions();
-  }, [open]);
+  }, [open, refreshSessions]);
 
   useEffect(() => {
     if (!open || !selectedId) {
@@ -151,31 +166,10 @@ export default function SessionExplorer({
       setMessages([]);
       return;
     }
-    let cancelled = false;
-    setLoadingEvents(true);
-    const load = async () => {
-      const [eventRows, messageRows] = await Promise.all([
-        window.browser.agentTraceQuery({ sessionId: selectedId, limit: 1000 }),
-        window.browser.agentTraceListSessionItems(selectedId),
-      ]);
-      if (cancelled) return;
-      setEvents(eventRows as TraceEvent[]);
-      setMessages(messageRows);
-      setLoadingEvents(false);
-    };
-    void load().catch(reason => {
-      if (!cancelled) {
-        setError(reason instanceof Error ? reason.message : String(reason));
-        setLoadingEvents(false);
-      }
-    });
-    const liveTimer = window.setInterval(() => {
-      void load().catch(reason => {
-        if (!cancelled) setError(reason instanceof Error ? reason.message : String(reason));
-      });
-    }, 2500);
-    return () => { cancelled = true; window.clearInterval(liveTimer); };
-  }, [open, selectedId]);
+    void loadDetail(selectedId);
+    const liveTimer = window.setInterval(() => { void loadDetail(selectedId); }, 2500);
+    return () => { window.clearInterval(liveTimer); };
+  }, [open, selectedId, loadDetail]);
 
   const selected = sessions.find(item => item.id === selectedId);
   const chronological = useMemo(
@@ -209,7 +203,6 @@ export default function SessionExplorer({
     return sessions.filter(item => [
       sessionTitle(item),
       item.workspacePath ?? "",
-      item.expertName ?? "",
       item.lastMessagePreview ?? "",
       item.lastEventType ?? "",
     ].join(" ").toLocaleLowerCase().includes(term));
@@ -286,7 +279,7 @@ export default function SessionExplorer({
               onClick={() => setSelectedId(item.id)}
             >
               <span className="se-session-title">{sessionTitle(item)}</span>
-              <span className="se-session-workspace">{workspaceName(item.workspacePath)}{item.expertName ? " · " + item.expertName : ""}</span>
+              <span className="se-session-workspace">{workspaceName(item.workspacePath)}</span>
               <span className="se-session-preview">{item.lastMessagePreview?.trim() || eventLabel(item.lastEventType)}</span>
               <span className="se-session-footer">
                 <span>{formatTime(item.updatedAt)}</span>
@@ -302,7 +295,7 @@ export default function SessionExplorer({
         {!selected ? <Empty description="选择左侧任务会话查看记录" /> : <>
           <header className="se-main-header">
             <div className="se-title-block">
-              <div className="se-breadcrumb">{workspaceName(selected.workspacePath)}{selected.expertName ? " / " + selected.expertName : ""}</div>
+              <div className="se-breadcrumb">{workspaceName(selected.workspacePath)}</div>
               <h2>{sessionTitle(selected)}</h2>
               <div className="se-session-id">
                 <Text type="secondary">Session ID</Text>
@@ -314,13 +307,7 @@ export default function SessionExplorer({
               <Tag color={turns.length ? "processing" : "default"}>{turns.length ? turns.length + " 次执行" : "尚无执行"}</Tag>
               <Button icon={<ReloadOutlined />} onClick={() => {
                 void refreshSessions();
-                void Promise.all([
-                  window.browser.agentTraceQuery({ sessionId: selectedId, limit: 1000 }),
-                  window.browser.agentTraceListSessionItems(selectedId),
-                ]).then(([eventRows, messageRows]) => {
-                  setEvents(eventRows as TraceEvent[]);
-                  setMessages(messageRows);
-                }).catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
+                if (selectedId) void loadDetail(selectedId);
               }} loading={loadingEvents}>刷新</Button>
             </div>
           </header>
@@ -356,13 +343,7 @@ export default function SessionExplorer({
         <div className="session-explorer-window-actions">
           <Button icon={<ReloadOutlined />} onClick={() => {
             void refreshSessions();
-            if (selectedId) void Promise.all([
-              window.browser.agentTraceQuery({ sessionId: selectedId, limit: 1000 }),
-              window.browser.agentTraceListSessionItems(selectedId),
-            ]).then(([eventRows, messageRows]) => {
-              setEvents(eventRows as TraceEvent[]);
-              setMessages(messageRows);
-            }).catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
+            if (selectedId) void loadDetail(selectedId);
           }}>刷新</Button>
           <Button onClick={onClose}>关闭</Button>
         </div>

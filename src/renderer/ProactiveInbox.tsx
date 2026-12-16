@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, Card, Divider, Empty, Select, Space, Switch, Tag, Typography, message } from "antd";
 import type { AgentMemoryCandidate, AgentProactiveOpportunity, AgentProactiveSettings, ProactiveCategory, ProactiveFeedbackAction } from "../shared/types";
 
@@ -31,8 +31,12 @@ export default function ProactiveInbox({ taskId, opportunities, candidates = [],
 }) {
   const [settings, setSettings] = useState<AgentProactiveSettings>(initialSettings ?? DEFAULT_SETTINGS);
   const [savingSettings, setSavingSettings] = useState(false);
+  const settingsSeq = useRef(0);
+  const settingsDirty = useRef(false);
   const [busyId, setBusyId] = useState("");
-  useEffect(() => { if (initialSettings) setSettings(initialSettings); }, [initialSettings]);
+  useEffect(() => {
+    if (!settingsDirty.current && initialSettings) setSettings(initialSettings);
+  }, [initialSettings]);
   const active = useMemo(() => opportunities.filter(item => !["expired", "dismissed", "acted"].includes(item.status)), [opportunities]);
   const linkedCandidateIds = useMemo(() => new Set(opportunities
     .filter(item => item.category === "preference_confirmation")
@@ -43,17 +47,23 @@ export default function ProactiveInbox({ taskId, opportunities, candidates = [],
     [candidates, linkedCandidateIds, settings]);
 
   const saveSettings = async (next: AgentProactiveSettings) => {
+    const previous = settings;
+    const sequence = ++settingsSeq.current;
+    settingsDirty.current = true;
     setSettings(next);
     setSavingSettings(true);
     try {
       const saved = await window.browser.agentProactiveSaveSettings(next);
+      if (sequence !== settingsSeq.current) return;
+      settingsDirty.current = false;
       setSettings(saved);
       message.success("主动建议设置已保存。");
       onChanged();
     } catch (error) {
+      if (sequence === settingsSeq.current) setSettings(previous);
       message.error(error instanceof Error ? error.message : String(error));
     } finally {
-      setSavingSettings(false);
+      if (sequence === settingsSeq.current) setSavingSettings(false);
     }
   };
 

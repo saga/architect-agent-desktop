@@ -22,6 +22,19 @@ function rendererContentSecurityPolicy(mode: string) {
   return directives.join("; ");
 }
 
+/** Keep heavy visualization stacks out of the initial renderer chunk. */
+function manualChunks(id: string): string | undefined {
+  const path = id.replace(/\\/g, "/");
+  if (!path.includes("/node_modules/")) return undefined;
+  if (path.includes("/node_modules/echarts/") || path.includes("/node_modules/zrender/")) return "charts-echarts";
+  if (path.includes("/node_modules/@antv/g6") || path.includes("/node_modules/@antv/x6")) return "graphs";
+  if (path.includes("/node_modules/@antv/") || path.includes("/node_modules/@ant-design/charts/") || path.includes("/node_modules/@ant-design/plots/")) return "charts-ant";
+  if (path.includes("/node_modules/@a2ui/")) return "a2ui";
+  if (path.includes("/node_modules/react/") || path.includes("/node_modules/react-dom/") || path.includes("/node_modules/scheduler/")) return "react";
+  if (path.includes("/node_modules/antd/") || path.includes("/node_modules/@ant-design/")) return "antd";
+  return "vendor";
+}
+
 export default defineConfig(({ mode }) => {
   const contentSecurityPolicy = rendererContentSecurityPolicy(mode);
 
@@ -43,6 +56,9 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir: "dist/renderer",
       emptyOutDir: false,
+      rollupOptions: {
+        output: { manualChunks },
+      },
     },
     server: {
       host: "127.0.0.1",

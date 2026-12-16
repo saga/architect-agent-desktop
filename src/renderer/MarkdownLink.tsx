@@ -1,19 +1,22 @@
 import type { ReactNode } from "react";
+import { safeExternalHref } from "./url-safety";
 
 function MarkdownLink({ href, title, children }: { href?: string; title?: string; children?: ReactNode }) {
   const target = typeof href === "string" ? href : "";
-  return <a href={target} title={title}
+  // Validate at render time so an unchecked href never lands in the DOM.
+  const safeHref = safeExternalHref(target);
+  if (!safeHref) return <span title={title}>{children}</span>;
+  if (safeHref.startsWith("#")) {
+    return <a href={safeHref} title={title}
+      onClick={event => {
+        event.preventDefault();
+        document.getElementById(safeHref.slice(1))?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }}>{children}</a>;
+  }
+  return <a href={safeHref} title={title}
     onClick={event => {
-      if (!target) return;
       event.preventDefault();
-      if (target.startsWith("#")) {
-        document.getElementById(target.slice(1))?.scrollIntoView({ behavior: "smooth", block: "center" });
-        return;
-      }
-      let url: URL;
-      try { url = new URL(target); } catch { return; }
-      if (!["http:", "https:", "mailto:"].includes(url.protocol)) return;
-      void window.browser.openExternal(url.toString()).catch(() => undefined);
+      void window.browser.openExternal(safeHref).catch(() => undefined);
     }}>{children}</a>;
 }
 export const markdownComponents = { a: MarkdownLink };
