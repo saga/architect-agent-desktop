@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json",
     "build": "npm run clean && npm run typecheck && vite build && tsc -p tsconfig.electron.json",
     "package:mac": "npm run typecheck && npm test && npm run build && npm run test:layout:run && cross-env NODE_USE_SYSTEM_CA=1 electron-builder --mac dmg zip --x64 --publish never",
-    "package:win": "npm run typecheck && npm test && npm run build && npm run test:layout:run && cross-env NODE_USE_SYSTEM_CA=1 electron-builder --win portable --x64 --publish never",
+    "package:win": "npm run typecheck && npm test && npm run build && npm run test:layout:run && cross-env NODE_USE_SYSTEM_CA=1 ELECTRON_BUILDER_COMPRESSION_LEVEL=1 node scripts/package-win.mjs --win portable --x64 --publish never",
     "test:layout": "npm run build && npm run test:layout:run",
     "test": "vitest run",
     "package": "npm run typecheck && npm test && npm run build && npm run test:layout:run && cross-env NODE_USE_SYSTEM_CA=1 electron-builder --x64 --publish never",
