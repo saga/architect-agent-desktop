@@ -27,6 +27,7 @@ const MAX_PROACTIVE_EVENTS = 20_000;
 export class ProactiveStore{
  private readonly db:DatabaseSync;
  private eventWrites=0;
+ private closed=false;
  constructor(databasePath:string){
   if(databasePath!==":memory:"){mkdirSync(path.dirname(databasePath),{recursive:true,mode:0o700});try{chmodSync(path.dirname(databasePath),0o700);}catch{}}
   this.db=new DatabaseSync(databasePath);this.db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
@@ -187,5 +188,9 @@ export class ProactiveStore{
  private toOpportunity(row:Record<string,unknown>):AgentProactiveOpportunity{
   return{id:String(row.id),scope:typeof row.scope_value==="string"?row.scope_value:null,taskId:typeof row.task_id==="string"?row.task_id:null,category:String(row.category) as ProactiveCategory,title:String(row.title),explanation:String(row.explanation),suggestedAction:String(row.suggested_action),sourceRefs:parse<string[]>(row.source_refs_json,[]),confidence:Number(row.confidence),impact:Number(row.impact),urgency:Number(row.urgency),rankScore:Number(row.rank_score),status:String(row.status) as AgentProactiveOpportunity["status"],dedupeKey:String(row.dedupe_key),payload:parse<Record<string,unknown>>(row.payload_json,{}),createdAt:Number(row.created_at),updatedAt:Number(row.updated_at),expiresAt:row.expires_at==null?null:Number(row.expires_at),dueAt:row.due_at==null?null:Number(row.due_at),snoozedUntil:row.snoozed_until==null?null:Number(row.snoozed_until),lastPresentedAt:row.last_presented_at==null?null:Number(row.last_presented_at)};
  }
- close():void{this.db.close();}
+ close():void{
+  if(this.closed)return;
+  this.closed=true;
+  try{this.db.close();}catch{/* already closed */}
+ }
 }

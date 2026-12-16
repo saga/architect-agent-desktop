@@ -317,7 +317,17 @@ export class CopilotDesktopAgent {
  private currentUserEvidenceText = "";
  private goalEvidenceEnabled = true;
  private readonly analytics = new DuckDbAnalyticsService(path.join(app.getPath("userData"), "agent-analytics"));
- private readonly memory = new AgentMemoryStore(path.join(app.getPath("userData"), "agent-memory.sqlite"));
+ private readonly memory = CopilotDesktopAgent.createMemoryStore();
+ private static createMemoryStore(): AgentMemoryStore {
+  const databasePath = path.join(app.getPath("userData"), "agent-memory.sqlite");
+  try { return new AgentMemoryStore(databasePath); }
+  catch (error) {
+   // A corrupt/unavailable memory database must not kill startup before any
+   // window exists; degrade to a process-local store instead.
+   console.error("[agent-memory] persistent store unavailable; using in-memory fallback", error);
+   return new AgentMemoryStore(":memory:");
+  }
+ }
  private readonly localEmbedding = new LocalEmbeddingService();
  private a2ui: A2UIServiceContract | null = null;
  private async ensureA2UI(): Promise<A2UIServiceContract> {
@@ -333,7 +343,7 @@ export class CopilotDesktopAgent {
   return this.a2ui;
  }
  private taskContext:{systemPrompt:string;toolPermission:AgentToolPermission;allowAllTools:boolean;skills:string[];tools:string[]}|null=null;
- private client:CopilotClient|null=null; private session:CopilotSession|null=null; private starting:Promise<void>|null=null; private active=false; private settings:AgentSettings; private inspectedModels=new Map<string,AgentModelInfo>(); private codeBuddyQuery:{interrupt?:()=>Promise<void>}|null=null; private codeBuddyAbortController:AbortController|null=null; private readonly codeRuntimeAbortControllers = new Set<AbortController>(); private readonly codeRuntime = new UtilityProcessAgentRuntime();
+ private client:CopilotClient|null=null; private session:CopilotSession|null=null; private starting:Promise<void>|null=null; private active=false; private settings:AgentSettings; private inspectedModels=new Map<string,AgentModelInfo>(); private codeBuddyQuery:{interrupt?:()=>Promise<void>}|null=null; private codeBuddyAbortController:AbortController|null=null; private readonly codeRuntimeAbortControllers = new Set<AbortController>(); private readonly codeRuntime = new UtilityProcessAgentRuntime(); private activeRequest:Promise<void>|null=null; private stopCopilotSessionPromise:Promise<void>|null=null; private disposed=false;
  constructor(private publish:(event:CopilotEvent)=>void,private browser:BrowserAgentTools,settings:AgentSettings,private getPluginInstructions:(skills?:string[],nativeComponentsByPlugin?:PluginNativeComponents)=>string|Promise<string>=() => "",workspacePath:string|null=null,private recordTrace:(type:string,data:unknown,status?:string,payloadComplete?:boolean)=>void=()=>{},initialTaskContext:{systemPrompt:string;toolPermission:AgentToolPermission;allowAllTools:boolean;skills:string[];tools:string[]}|null=null,private getMcpServers:()=>McpServerConfig[]=()=>[],private getPluginRuntimeDirectories:(provider:AgentProvider)=>PluginRuntimeEntry[]|Promise<PluginRuntimeEntry[]>=()=>[],private searchTranscriptMessages:(workspacePath:string|null,query:string,limit:number)=>Array<Record<string,unknown>>=()=>[],private loadMemorySources:(workspacePath:string|null,cursor:MemoryDreamCursor,limit:number)=>MemorySourceEvidence[]=()=>[]){this.settings=settings;this.workspacePath=workspacePath;this.taskContext=initialTaskContext?{...initialTaskContext,allowAllTools:initialTaskContext.allowAllTools===true,skills:[...initialTaskContext.skills],tools:[...initialTaskContext.tools]}:null;}
  setApprovedFiles(paths: string[]): void { this.approvedFiles = new Set(paths.filter(value => typeof value === "string").slice(0, 20)); }
  setMemoryContext(sessionId: string | null, traceId: string | null, taskId: string | null = null, allowGoalUpdates = true): void { this.memorySessionId = sessionId; this.memoryTraceId = traceId; this.currentTaskId = taskId; this.goalEvidenceEnabled = allowGoalUpdates; }
@@ -1016,7 +1026,33 @@ export class CopilotDesktopAgent {
   if(!this.session)throw new Error("Copilot session could not be initialized.");
   return this.session;
  }
+ private assertGeneration(generation:number):void{
+  if(generation!==this.generation)throw new Error("Agent session was stopped before the request could be sent.");
+ }
+ /**
+  * Release every resource owned by this agent (provider session, code
+  * runtime, DuckDB handles, memory database). Idempotent; intended for
+  * application shutdown only — routine stop() must not dispose the stores.
+  */
+ async dispose():Promise<void>{
+  if(this.disposed)return;
+  this.disposed=true;
+  try{await this.stop();}catch(error){console.error("[agent] stop during dispose failed",error);}
+  try{await this.analytics.close();}catch{/* best effort shutdown */}
+  try{this.memory.close();}catch{/* already closed */}
+ }
+ /** Synchronous fallback for paths that cannot await (Electron will-quit). */
+ closeMemoryStoresSync():void{
+  try{this.memory.close();}catch{/* already closed */}
+  void this.analytics.close().catch(()=>undefined);
+ }
  private async stopCopilotSession():Promise<void>{
+  if(this.stopCopilotSessionPromise)return this.stopCopilotSessionPromise;
+  const stopping=this.stopCopilotSessionOnce();
+  this.stopCopilotSessionPromise=stopping;
+  try{await stopping;}finally{if(this.stopCopilotSessionPromise===stopping)this.stopCopilotSessionPromise=null;}
+ }
+ private async stopCopilotSessionOnce():Promise<void>{
   this.generation+=1;
   const pending=this.starting;
   const client=this.client;
@@ -1032,14 +1068,20 @@ export class CopilotDesktopAgent {
  }
  private async sendCopilot(prompt:string,history?:AgentChatMessage[]){
   const session=await this.ensureCopilotSession();
+  const generation=this.generation;
   let sawDelta=false;let sawReasoningDelta=false;
   const memoryContext=await this.resolveRequestMemoryContext(prompt,history);
+  // stop()/configure()/workspace changes bump the generation and drop this
+  // session while memory resolution (local embedding HTTP) was in flight.
+  // Never send on a session that has been stopped underneath us.
+  if(generation!==this.generation||this.session!==session)throw new Error("Copilot session was stopped before the request could be sent.");
   const basePrompt=historyPrompt(history,prompt);
   const effectivePrompt=memoryContext?basePrompt+"\n\n"+memoryContext:basePrompt;
   const requestId=randomUUID();
   const a2uiTurn=this.getA2UI().createTurn(this.a2uiSessionScope());
   const nativeComponentsByPlugin=Object.fromEntries(this.copilotPluginRuntimeDirectories.map(directory=>[path.basename(directory),["skills","commands","agents"] as const]));
   const system=await this.systemPromptContent(true,nativeComponentsByPlugin);
+  if(generation!==this.generation||this.session!==session)throw new Error("Copilot session was stopped before the request could be sent.");
   const snapshot=this.contextSnapshot("copilot",effectivePrompt,system,this.registeredTools,{
    model:this.settings.copilotModel,
    thinkingLevel:this.settings.thinkingLevel,
@@ -1248,11 +1290,13 @@ private async executeRawToolCalls(calls:RawToolInvocation[],handlers:Array<{name
   const abortController=new AbortController();
   this.codeBuddyAbortController=abortController;
   const memoryContext=await this.resolveRequestMemoryContext(prompt,history);
+  if(abortController.signal.aborted)throw new Error("CodeBuddy request was cancelled before it could be sent.");
   const basePrompt=historyPrompt(history,prompt);
   let currentPrompt=memoryContext?basePrompt+"\n\n"+memoryContext:basePrompt;
   let finalAnswer="";
   timeout=setTimeout(()=>{void this.cancel();},300000);
    for(let step=0;step<MAX_QUERIES;step++){
+    if(abortController.signal.aborted)throw new Error("CodeBuddy request was cancelled.");
     const query=sdk.query({prompt:currentPrompt,options:{...queryOptions,abortController}});
     this.codeBuddyQuery=query;
     let answer="";let sawThinkingDelta=false;let resultEvent:unknown;
@@ -1345,9 +1389,60 @@ private async executeRawToolCalls(calls:RawToolInvocation[],handlers:Array<{name
    [],
   );
  }
- async send(prompt:string,history?:AgentChatMessage[],attachments:string[]=[]):Promise<void>{if(this.active)throw new Error("Agent is already processing a message.");this.active=true;this.currentUserEvidenceText=[...(history??[]).filter(message=>message.role==="user").map(message=>message.content),prompt.split(/\n## 本轮附件解析结果/i,1)[0]??prompt].join("\u0000");this.publish({type:"status",status:"starting"});try{await this.ensureA2UI();const attachmentContext=await this.prepareAttachments(attachments);const effectivePrompt=attachmentContext?prompt+"\n\n"+attachmentContext:prompt;if(this.settings.provider==="codebuddy"){if(!isAgentDevMode())throw new Error("CodeBuddy is disabled in this build.");await this.sendCodeBuddy(effectivePrompt,history);}else await this.sendCopilot(effectivePrompt,history);this.publish({type:"done"});}catch(error){const message=error instanceof Error?error.message:String(error);const hint=this.settings.provider==="codebuddy"?"":"\n\n请检查 GitHub Copilot 账号授权状态，并确认当前账号有可用模型权限。";this.publish({type:"error",text:message+hint});throw error;}finally{this.active=false;this.currentUserEvidenceText="";}}
+ async send(prompt:string,history?:AgentChatMessage[],attachments:string[]=[]):Promise<void>{
+  if(this.active)throw new Error("Agent is already processing a message.");
+  this.active=true;
+  const generation=this.generation;
+  this.currentUserEvidenceText=[...(history??[]).filter(message=>message.role==="user").map(message=>message.content),prompt.split(/\n## 本轮附件解析结果/i,1)[0]??prompt].join("\u0000");
+  this.publish({type:"status",status:"starting"});
+  const request=(async()=>{
+   try{
+    await this.ensureA2UI();
+    this.assertGeneration(generation);
+    const attachmentContext=await this.prepareAttachments(attachments);
+    this.assertGeneration(generation);
+    const effectivePrompt=attachmentContext?prompt+"\n\n"+attachmentContext:prompt;
+    if(this.settings.provider==="codebuddy"){
+      if(!isAgentDevMode())throw new Error("CodeBuddy is disabled in this build.");
+      await this.sendCodeBuddy(effectivePrompt,history);
+    }else await this.sendCopilot(effectivePrompt,history);
+    this.publish({type:"done"});
+   }catch(error){
+    const message=error instanceof Error?error.message:String(error);
+    const hint=this.settings.provider==="codebuddy"?"":"\n\n请检查 GitHub Copilot 账号授权状态，并确认当前账号有可用模型权限。";
+    this.publish({type:"error",text:message+hint});
+    throw error;
+   }
+  })();
+  this.activeRequest=request;
+  try{await request;}
+  finally{
+   if(this.activeRequest===request)this.activeRequest=null;
+   this.active=false;
+   this.currentUserEvidenceText="";
+  }
+ }
  async cancel():Promise<void>{for(const controller of this.codeRuntimeAbortControllers)controller.abort();if(this.settings.provider==="codebuddy"){this.codeBuddyAbortController?.abort();if(this.codeBuddyQuery?.interrupt)await this.codeBuddyQuery.interrupt();}else if(this.active&&this.session)await this.session.abort();}
  isBusy():boolean{return this.active;}
  async resetConversation():Promise<void>{if(this.active)throw new Error("Wait for the current Agent request to finish before switching Tasks.");if(this.a2ui)this.a2ui.reset(this.a2uiSessionScope());await this.stopCopilotSession();}
- async stop():Promise<void>{if(this.active){try{await this.cancel();}catch{/* the request is being torn down */}}for(const controller of this.codeRuntimeAbortControllers)controller.abort();await this.codeRuntime.dispose();await this.stopCopilotSession();}
+ async stop():Promise<void>{
+  if(this.active){try{await this.cancel();}catch{/* the request is being torn down */}}
+  for(const controller of this.codeRuntimeAbortControllers)controller.abort();
+  await this.codeRuntime.dispose();
+  await this.stopCopilotSession();
+  // Cancellation is only a request to stop: wait (bounded) for the in-flight
+  // sendCodeBuddy/sendCopilot loop to actually unwind so no publish/trace
+  // writes land after the caller believes the agent is stopped. The bound
+  // keeps a stuck SDK from holding shutdown/configure forever; the outer
+  // quit path applies its own deadline on top of this.
+  const inFlight=this.activeRequest;
+  if(inFlight){
+   let timer:ReturnType<typeof setTimeout>|undefined;
+   await Promise.race([
+    inFlight.catch(()=>undefined),
+    new Promise<void>((resolve)=>{timer=setTimeout(resolve,5000);timer.unref();}),
+   ]);
+   if(timer)clearTimeout(timer);
+  }
+ }
 }

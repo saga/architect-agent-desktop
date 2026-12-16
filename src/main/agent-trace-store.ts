@@ -169,7 +169,8 @@ export class AgentTraceStore {
 
   setDirectory(directory: string): void {
     const next = path.resolve(directory);
-    if (next === this.directory) return;
+    // A closed store (database === null) must reopen even for the same path.
+    if (next === this.directory && this.database) return;
     const previousDirectory = this.directory;
     const previousDatabase = this.database;
     this.database = null;

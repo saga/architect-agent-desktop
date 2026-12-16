@@ -26,12 +26,12 @@ import { BrowserCdp, withCdpDeadline } from "./browser-cdp";
 import { findChromeExecutable } from "./chrome-browser";
 import path from "node:path";
 import { isTrustedAppUrl } from "./app-url-policy";
-import { readFileSync, realpathSync, rmSync, statSync, watch as watchFs, type FSWatcher } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, watch as watchFs, type FSWatcher } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import type { AgentChatMessage, AgentProvider, AgentSessionItem, AgentSettings, AgentTask, AgentExpert, AgentSchedule, AgentScheduleRun, AgentWorkspaceSnapshot, AgentToolPermission, BrowserDownloadEvent, BrowserState, BrowserTabState } from "../shared/types";
 import { parseAgentSessionItems } from "./agent-session";
 import { installCrashHandlers, recordCrash, recordOperation } from "./diagnostics";
-import { writeJsonAtomic } from "./json-store";
+import { quarantineJsonFile, readJsonStateFile, writeJsonAtomic } from "./json-store";
 import { loadAgentDevMode } from "./provider-mode";
 import { exportPlugin, importPlugin, listApprovedPluginRuntimeEntries, listPlugins, readEnabledPluginInstructions, removePlugin, setPluginEnabled, setPluginRuntimeApproved } from "./plugins/plugin-registry";
 import { importAgentSkill, importAgentSkillArchive, listAgentSkills, listMcpServers, readEnabledAgentSkillInstructions, removeAgentSkill, removeMcpServer, saveMcpServer, setAgentSkillEnabled, setMcpServerEnabled } from "./agent-extensions";
@@ -55,6 +55,34 @@ const APP_ID = "com.saga.architectagentdesktop";
 const HOME_URL = "https://www.google.com/";
 const BROWSER_PARTITION = "persist:architect-agent-browser";
 const ASKABLE_PERMISSIONS = new Set(["media", "display-capture", "geolocation", "notifications", "clipboard-read"]);
+
+// Startup ordering invariant: crash handling and the single-instance lock
+// must be installed before ANY top-level state loading below (JSON migration
+// writes, SQLite opens). Previously both ran near the end of the module, so a
+// second instance opened the primary's WAL databases and rewrote task state
+// before losing the lock race, and an early startup failure died silently.
+app.setAppUserModelId(APP_ID);
+installCrashHandlers();
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  // Exit before touching userData state; a duplicate instance must never race
+  // the primary instance's databases or JSON files.
+  app.exit(0);
+}
+app.on("second-instance", () => {
+  if (!app.isReady()) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createMainWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  if (!mainWindow.isVisible()) mainWindow.show();
+  mainWindow.focus();
+});
+recordOperation("app", `start ${app.getVersion()} ${process.platform}/${process.arch}`);
+void primeLoginShellEnvironment().catch((error: unknown) => {
+  recordOperation("login-shell-env", "prime failed: " + (error instanceof Error ? error.message : String(error)));
+});
 
 interface BrowserTab {
   id: string;
@@ -118,13 +146,16 @@ const AGENT_SCHEDULES_PATH = path.join(app.getPath("userData"), "agent-schedules
 const AGENT_SCHEDULE_RUNS_PATH = path.join(app.getPath("userData"), "agent-schedule-runs.json");
 const AGENT_WORKSPACE_PREFERENCES_PATH = path.join(app.getPath("userData"), "agent-workspace-preferences.json");
 const ACTIVE_AGENT_TASK_PATH = path.join(app.getPath("userData"), "active-agent-task.json");
-const LEGACY_AGENT_SESSION_ITEMS = 200;
 const AGENT_DATA_SETTINGS_PATH = path.join(app.getPath("userData"), "agent-data.json");
 function loadAgentDataDirectory(): string {
-  try {
-    const raw = JSON.parse(readFileSync(AGENT_DATA_SETTINGS_PATH, "utf8")) as { directory?: unknown };
-    if (typeof raw.directory === "string" && raw.directory.trim()) return path.resolve(raw.directory);
-  } catch { /* use the application default */ }
+  const loaded = readJsonStateFile(AGENT_DATA_SETTINGS_PATH);
+  if (loaded.status === "corrupt") {
+    recordOperation("agent-data", "corrupt settings quarantined: " + (loaded.quarantinedPath ?? "(quarantine failed)"));
+  }
+  if (loaded.status === "ok") {
+    const raw = loaded.value as { directory?: unknown } | null;
+    if (raw && typeof raw.directory === "string" && raw.directory.trim()) return path.resolve(raw.directory);
+  }
   return path.join(app.getPath("userData"), "agent-data");
 }
 function createAgentTraceStore(): AgentTraceStore {
@@ -142,10 +173,23 @@ function createAgentTraceStore(): AgentTraceStore {
 }
 const agentTraceStore = createAgentTraceStore();
 function createProactiveStore():ProactiveStore{
-  const filename=path.join(app.getPath("userData"),"agent-memory.sqlite");
-  try{return new ProactiveStore(filename);}
-  catch(error){
-    recordOperation("proactive","persistent store unavailable; using process-local fallback: "+(error instanceof Error?error.message:String(error)));
+  // Proactive data used to share agent-memory.sqlite with the Memory store in
+  // two independent DatabaseSync connections. Give it a dedicated file, with
+  // a one-time copy migration of the legacy shared file (including WAL
+  // sidecars) taken before either store opens a connection.
+  const legacyFilename=path.join(app.getPath("userData"),"agent-memory.sqlite");
+  const filename=path.join(app.getPath("userData"),"agent-proactive.sqlite");
+  try{
+    if(!existsSync(filename)&&existsSync(legacyFilename)){
+      for(const suffix of ["","-wal","-shm"]){
+        const source=legacyFilename+suffix;
+        if(existsSync(source))copyFileSync(source,filename+suffix);
+      }
+      recordOperation("proactive","migrated proactive store to dedicated file agent-proactive.sqlite");
+    }
+    return new ProactiveStore(filename);
+  }catch(error){
+    recordOperation("proactive","dedicated store unavailable; using process-local fallback: "+(error instanceof Error?error.message:String(error)));
     return new ProactiveStore(":memory:");
   }
 }
@@ -274,8 +318,13 @@ const MCP_CONFIG_PATH = path.join(app.getPath("userData"), "mcp-servers.json");
 const AGENT_SKILL_ROOT = path.join(app.getPath("userData"), "skills");
 const AGENT_SKILL_REGISTRY_PATH = path.join(app.getPath("userData"), "skills.json");
 function loadWorkspaceProject(): WorkspaceProject {
+  const loaded = readJsonStateFile(WORKSPACE_PROJECT_PATH);
+  if (loaded.status !== "ok") {
+    if (loaded.status === "corrupt") recordOperation("workspace", "corrupt workspace-project.json quarantined: " + (loaded.quarantinedPath ?? "(quarantine failed)"));
+    return { path: null, name: null };
+  }
   try {
-    const raw = JSON.parse(readFileSync(WORKSPACE_PROJECT_PATH, "utf8")) as { path?: unknown };
+    const raw = loaded.value as { path?: unknown };
     if (typeof raw.path !== "string" || !raw.path.trim()) return { path: null, name: null };
     const selected = realpathSync(raw.path);
     if (!statSync(selected).isDirectory()) return { path: null, name: null };
@@ -284,7 +333,19 @@ function loadWorkspaceProject(): WorkspaceProject {
 }
 let workspaceProject = loadWorkspaceProject();
 function loadJsonValue(file: string): unknown {
-  try { return JSON.parse(readFileSync(file, "utf8")) as unknown; } catch { return null; }
+  const loaded = readJsonStateFile(file);
+  if (loaded.status === "ok") return loaded.value;
+  if (loaded.status === "corrupt") {
+    // Never let a later default-state write destroy the only copy: the
+    // corrupt file has been quarantined aside by readJsonStateFile.
+    recordOperation("state", "corrupt JSON quarantined: " + file + " -> " + (loaded.quarantinedPath ?? "(quarantine failed)"));
+  }
+  return null;
+}
+/** Startup migration/seed writes must not abort boot (e.g. read-only userData). */
+function persistStartupJson(file: string, value: unknown, label: string): void {
+  try { writeJsonAtomic(file, value); }
+  catch (error) { recordOperation("startup", "could not persist " + label + ": " + (error instanceof Error ? error.message : String(error))); }
 }
 const now = Date.now();
 const initialSessionId = createHash("sha256").update(workspaceProject.path ?? "__default_workspace__").digest("hex").slice(0, 32);
@@ -323,7 +384,7 @@ if (!agentTasks.length) {
     });
   }
   agentTasks = migrated.sort((a, b) => b.updatedAt - a.updatedAt);
-  writeJsonAtomic(AGENT_TASKS_PATH, agentTasks);
+  persistStartupJson(AGENT_TASKS_PATH, agentTasks, "migrated agent tasks");
 }
 let agentExperts = parseAgentExperts(loadJsonValue(AGENT_EXPERTS_PATH));
 if (!agentExperts.length) {
@@ -332,7 +393,7 @@ if (!agentExperts.length) {
     { id: "researcher", name: "研究分析师", description: "擅长网页研究、资料归纳、比较分析和报告整理。", systemPrompt: "你是一名严谨的研究分析师。优先使用一手资料，区分事实、推断和不确定性，保留来源与证据。先研究再综合，不要编造引用。", toolPermission: "none", allowAllTools: false, skills: [], tools: [], createdAt: now, updatedAt: now },
     { id: "developer", name: "开发工程师", description: "擅长代码阅读、实现、测试和调试。", systemPrompt: "你是一名资深软件工程师。先理解现有架构和代码约定，优先做范围明确的最小变更，执行相关类型检查和测试，并报告实际验证结果。", toolPermission: "none", allowAllTools: false, skills: [], tools: [], createdAt: now, updatedAt: now },
   ];
-  writeJsonAtomic(AGENT_EXPERTS_PATH, agentExperts);
+  persistStartupJson(AGENT_EXPERTS_PATH, agentExperts, "seeded agent experts");
 }
 let agentSchedules = parseAgentSchedules(loadJsonValue(AGENT_SCHEDULES_PATH));
 let agentScheduleRuns = parseAgentScheduleRuns(loadJsonValue(AGENT_SCHEDULE_RUNS_PATH));
@@ -346,7 +407,7 @@ for (const run of agentScheduleRuns) {
     recoveredScheduleRuns = true;
   }
 }
-if (recoveredScheduleRuns) writeJsonAtomic(AGENT_SCHEDULE_RUNS_PATH, agentScheduleRuns);
+if (recoveredScheduleRuns) persistStartupJson(AGENT_SCHEDULE_RUNS_PATH, agentScheduleRuns, "recovered schedule runs");
 let agentWorkspacePreferences = parseAgentWorkspacePreferences(loadJsonValue(AGENT_WORKSPACE_PREFERENCES_PATH));
 const savedActiveTask = loadJsonValue(ACTIVE_AGENT_TASK_PATH) as { taskId?: unknown } | null;
 const interruptedScheduleRun = typeof savedActiveTask?.taskId === "string"
@@ -359,7 +420,7 @@ const preferredActiveTaskId = recoveredActiveTaskId && agentTasks.some(task => t
 activeAgentTaskId = typeof preferredActiveTaskId === "string" && agentTasks.some(task => task.id === preferredActiveTaskId)
   ? preferredActiveTaskId
   : (agentTasks.find(task => task.sessionId === initialSessionId)?.id ?? agentTasks[0].id);
-writeJsonAtomic(ACTIVE_AGENT_TASK_PATH, { taskId: activeAgentTaskId });
+persistStartupJson(ACTIVE_AGENT_TASK_PATH, { taskId: activeAgentTaskId }, "active agent task");
 const startupTask = agentTasks.find(task => task.id === activeAgentTaskId);
 if (startupTask) {
   try {
@@ -371,25 +432,42 @@ function currentAgentSessionPath(sessionId = currentTraceSessionId()): string {
   return path.join(AGENT_SESSION_ROOT, sessionId + ".json");
 }
 function loadWorkspaceDocument(): WorkspaceDocument {
-  try {
-    return parseWorkspaceDocument(JSON.parse(readFileSync(WORKSPACE_DOCUMENT_PATH, "utf8")));
-  } catch {
-    // One-time migration: the v1 layout preference file is read only when no
-    // valid WorkspaceDocument exists. All subsequent writes use the v2 tree.
-    let legacyLayout: unknown = null;
-    try { legacyLayout = JSON.parse(readFileSync(LEGACY_WORKSPACE_LAYOUT_PATH, "utf8")); }
-    catch { /* first launch or no legacy layout */ }
-    const migrated = parseWorkspaceDocument(legacyLayout);
-    try { writeJsonAtomic(WORKSPACE_DOCUMENT_PATH, migrated); }
-    catch (error) { console.error("Unable to persist migrated workspace document", error); }
-    return migrated;
+  const loaded = readJsonStateFile(WORKSPACE_DOCUMENT_PATH);
+  if (loaded.status === "ok") {
+    try {
+      return parseWorkspaceDocument(loaded.value);
+    } catch {
+      // Parseable JSON with an invalid shape: preserve it before migrating.
+      const quarantined = quarantineJsonFile(WORKSPACE_DOCUMENT_PATH);
+      recordOperation("workspace-document", "invalid workspace document quarantined: " + (quarantined ?? "(quarantine failed)"));
+    }
+  } else if (loaded.status === "corrupt") {
+    recordOperation("workspace-document", "corrupt workspace document quarantined: " + (loaded.quarantinedPath ?? "(quarantine failed)"));
   }
+  // One-time migration: the v1 layout preference file is read only when no
+  // valid WorkspaceDocument exists. All subsequent writes use the v2 tree.
+  // A corrupt v2 file has already been quarantined above, so persisting the
+  // migrated document can never destroy the only original copy.
+  let legacyLayout: unknown = null;
+  try { legacyLayout = JSON.parse(readFileSync(LEGACY_WORKSPACE_LAYOUT_PATH, "utf8")); }
+  catch { /* first launch or no legacy layout */ }
+  const migrated = parseWorkspaceDocument(legacyLayout);
+  try { writeJsonAtomic(WORKSPACE_DOCUMENT_PATH, migrated); }
+  catch (error) { console.error("Unable to persist migrated workspace document", error); }
+  return migrated;
 }
 let workspaceDocument = loadWorkspaceDocument();
 const DEFAULT_SETTINGS: AgentSettings = { provider: "copilot", copilotModel: "", codebuddyModel: "", thinkingLevel: "medium", toolPermission: "none", memoryEmbeddingProvider: "disabled", memoryEmbeddingBaseUrl: "http://127.0.0.1:11434", memoryEmbeddingModel: "nomic-embed-text", systemPrompt: "You are a helpful desktop browser agent. Use browser tools to inspect the current page before answering, explain what you did, and keep responses concise. The application safety rules take priority over this prompt." };
 function loadAgentSettings(): AgentSettings {
+  const loaded = readJsonStateFile(SETTINGS_PATH);
+  if (loaded.status !== "ok") {
+    if (loaded.status === "corrupt") {
+      recordOperation("agent-settings", "corrupt settings quarantined: " + (loaded.quarantinedPath ?? "(quarantine failed)"));
+    }
+    return { ...DEFAULT_SETTINGS };
+  }
   try {
-    const raw = JSON.parse(readFileSync(SETTINGS_PATH, "utf8")) as Partial<AgentSettings> & { toolPermissionModelVersion?: number };
+    const raw = loaded.value as Partial<AgentSettings> & { toolPermissionModelVersion?: number };
     const hasExplicitPermissionModel = raw.toolPermissionModelVersion === 2;
     let embedding = DEFAULT_SETTINGS;
     try {
@@ -427,32 +505,46 @@ function taskForId(taskId?: string): AgentTask {
 }
 function loadAgentSession(taskId?: string): AgentSessionItem[] {
   const task = taskForId(taskId);
+  // SQLite (agentTraceStore) is the single source of truth for sessions.
+  // The per-session JSON files are read-only legacy fallbacks used only when
+  // a session was never migrated into SQLite; they are never written again.
   const stored = agentTraceStore.listSessionItems(task.sessionId);
   if (stored.length) return parseAgentSessionItems(stored);
-  try {
-    const parsed = JSON.parse(readFileSync(currentAgentSessionPath(task.sessionId), "utf8")) as { items?: unknown };
-    return parseAgentSessionItems(parsed.items);
-  } catch {
-    if (!task.workspacePath && task.sessionId === initialSessionId) {
-      try {
-        const legacy = JSON.parse(readFileSync(LEGACY_AGENT_SESSION_PATH, "utf8")) as { items?: unknown };
-        return parseAgentSessionItems(legacy.items);
-      } catch { /* no legacy default-workspace session */ }
-    }
-    return [];
+  const legacyFile = readJsonStateFile(currentAgentSessionPath(task.sessionId));
+  if (legacyFile.status === "ok") {
+    return parseAgentSessionItems((legacyFile.value as { items?: unknown } | null)?.items);
   }
+  if (legacyFile.status === "corrupt") {
+    recordOperation("session", "corrupt legacy session JSON quarantined: " + (legacyFile.quarantinedPath ?? "(quarantine failed)"));
+  }
+  if (!task.workspacePath && task.sessionId === initialSessionId) {
+    const legacy = readJsonStateFile(LEGACY_AGENT_SESSION_PATH);
+    if (legacy.status === "ok") return parseAgentSessionItems((legacy.value as { items?: unknown } | null)?.items);
+    if (legacy.status === "corrupt") {
+      recordOperation("session", "corrupt legacy agent-session.json quarantined: " + (legacy.quarantinedPath ?? "(quarantine failed)"));
+    }
+  }
+  return [];
 }
 function saveAgentSession(items: AgentSessionItem[], taskId?: string): void {
   const task = taskForId(taskId);
   const complete = parseAgentSessionItems(items);
+  // Single write path: SQLite only. The former JSON mirror (truncated to the
+  // last 200 items) could tear against the SQLite write and resurrect stale
+  // history after an agent-data directory switch.
   try {
     agentTraceStore.saveSessionItems(task.sessionId, task.workspacePath, complete);
-    writeJsonAtomic(currentAgentSessionPath(task.sessionId), { version: 1, updatedAt: Date.now(), items: complete.slice(-LEGACY_AGENT_SESSION_ITEMS) });
-    task.updatedAt = Date.now();
-    writeJsonAtomic(AGENT_TASKS_PATH, agentTasks);
   } catch (error) {
     recordOperation("session", "save failed: " + (error instanceof Error ? error.message : String(error)));
     throw error;
+  }
+  task.updatedAt = Date.now();
+  try {
+    persistAgentTasks();
+  } catch (error) {
+    // The session itself is committed; a failed task-index update must not
+    // report a failed save. The next successful save rewrites the index.
+    recordOperation("session", "session committed but task index persist failed: " + (error instanceof Error ? error.message : String(error)));
   }
 }
 let agentSettings = loadAgentSettings();
@@ -659,44 +751,80 @@ async function activateAgentTask(taskId: string, publish = true, scheduled = fal
   if (taskActivationPending || copilotAgent.isBusy()) throw new Error("另一个 Task 切换或 Agent 请求正在运行，请稍后重试。");
   taskActivationPending = true;
   try {
-  const task = taskForId(taskId);
-  let nextWorkspace: WorkspaceProject;
-  try {
-    nextWorkspace = safeWorkspaceProject(task.workspacePath);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
-    const missingPath = task.workspacePath;
-    recordOperation("workspace", "Task " + task.id + " references a missing Workspace: " + missingPath);
-    // Keep the original path on the Task so the user can reselect or restore it.
-    // The active Agent runtime is detached from the missing directory.
-    nextWorkspace = { path: null, name: null };
-  }
-  const expert = task.expertId ? agentExperts.find(item => item.id === task.expertId) : undefined;
-  await copilotAgent.setWorkspacePath(nextWorkspace.path);
-  await copilotAgent.setTaskContext(expert ? {
-    systemPrompt: expert.systemPrompt,
-    toolPermission: expert.toolPermission,
-      allowAllTools: expert.allowAllTools,
-    skills: expert.skills,
-    tools: expert.tools,
-  } : null);
-  await copilotAgent.resetConversation();
-  copilotAgent.setApprovedFiles([...(approvedAgentFiles.get(task.id) ?? [])]);
-  const previousTaskId=activeAgentTaskId;
-  const previousTask=agentTasks.find(item=>item.id===previousTaskId);
-  activeAgentTaskId=task.id;
-  workspaceProject=nextWorkspace;
-  startProactiveWorkspaceWatcher(task);
-  if(previousTaskId!==task.id)recordTaskTrace(task,"agent.task.switched",{previousTaskId,taskId:task.id,workspacePath:task.workspacePath});
-  if(previousTask?.workspacePath!==task.workspacePath)recordTaskTrace(task,"agent.workspace.changed",{previousWorkspacePath:previousTask?.workspacePath??null,workspacePath:task.workspacePath});
-  writeJsonAtomic(ACTIVE_AGENT_TASK_PATH, { taskId: activeAgentTaskId });
-  writeJsonAtomic(WORKSPACE_PROJECT_PATH, workspaceProject);
-  if (publish) {
-    publishWorkspaceProject();
-    publishAgentWorkspaceSnapshot();
-  }
-  return task;
+    const task = taskForId(taskId);
+    let nextWorkspace: WorkspaceProject;
+    try {
+      nextWorkspace = safeWorkspaceProject(task.workspacePath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+      const missingPath = task.workspacePath;
+      recordOperation("workspace", "Task " + task.id + " references a missing Workspace: " + missingPath);
+      // Keep the original path on the Task so the user can reselect or restore it.
+      // The active Agent runtime is detached from the missing directory.
+      nextWorkspace = { path: null, name: null };
+    }
+    const expertFor = (candidate: AgentTask) => candidate.expertId ? agentExperts.find(item => item.id === candidate.expertId) : undefined;
+    const contextFor = (candidate: AgentTask) => {
+      const expert = expertFor(candidate);
+      return expert ? {
+        systemPrompt: expert.systemPrompt,
+        toolPermission: expert.toolPermission,
+        allowAllTools: expert.allowAllTools,
+        skills: expert.skills,
+        tools: expert.tools,
+      } : null;
+    };
+    // Snapshot everything a failed switch must restore. Previously the
+    // Copilot runtime was mutated first and the global task/workspace were
+    // committed last, so a mid-switch failure left memory scope pointing at
+    // the wrong workspace while the UI still showed the old task.
+    const previousTaskId = activeAgentTaskId;
+    const previousTask = agentTasks.find(item => item.id === previousTaskId);
+    const previousWorkspace = workspaceProject;
+    const rollbackCopilot = async () => {
+      try {
+        await copilotAgent.setWorkspacePath(previousWorkspace.path);
+        await copilotAgent.setTaskContext(previousTask ? contextFor(previousTask) : null);
+        await copilotAgent.resetConversation();
+        copilotAgent.setApprovedFiles([...(approvedAgentFiles.get(previousTaskId) ?? [])]);
+      } catch (rollbackError) {
+        recordOperation("agent-task-switch", "rollback after failed switch to " + task.id + " also failed: " + (rollbackError instanceof Error ? rollbackError.message : String(rollbackError)));
+      }
+    };
+    try {
+      await copilotAgent.setWorkspacePath(nextWorkspace.path);
+      await copilotAgent.setTaskContext(contextFor(task));
+      await copilotAgent.resetConversation();
+      copilotAgent.setApprovedFiles([...(approvedAgentFiles.get(task.id) ?? [])]);
+    } catch (error) {
+      await rollbackCopilot();
+      throw error;
+    }
+    try {
+      writeJsonAtomic(ACTIVE_AGENT_TASK_PATH, { taskId: task.id });
+      writeJsonAtomic(WORKSPACE_PROJECT_PATH, nextWorkspace);
+    } catch (error) {
+      try {
+        writeJsonAtomic(ACTIVE_AGENT_TASK_PATH, { taskId: previousTaskId });
+        writeJsonAtomic(WORKSPACE_PROJECT_PATH, previousWorkspace);
+      } catch (fileRollbackError) {
+        recordOperation("agent-task-switch", "persist rollback after failed switch to " + task.id + " also failed: " + (fileRollbackError instanceof Error ? fileRollbackError.message : String(fileRollbackError)));
+      }
+      await rollbackCopilot();
+      throw error;
+    }
+    // Commit point: runtime, disk and only now the in-process globals agree.
+    activeAgentTaskId = task.id;
+    workspaceProject = nextWorkspace;
+    startProactiveWorkspaceWatcher(task);
+    if (previousTaskId !== task.id) recordTaskTrace(task, "agent.task.switched", { previousTaskId, taskId: task.id, workspacePath: task.workspacePath });
+    if (previousTask?.workspacePath !== task.workspacePath) recordTaskTrace(task, "agent.workspace.changed", { previousWorkspacePath: previousTask?.workspacePath ?? null, workspacePath: task.workspacePath });
+    if (publish) {
+      publishWorkspaceProject();
+      publishAgentWorkspaceSnapshot();
+    }
+    return task;
   } finally {
     taskActivationPending = false;
   }
@@ -1749,7 +1877,7 @@ function installApplicationMenu(): void {
 interface SavedWindowState { width: number; height: number; x?: number; y?: number; maximized?: boolean; }
 function loadWindowState(): SavedWindowState {
   try {
-    const raw = JSON.parse(readFileSync(WINDOW_STATE_PATH, "utf8")) as Partial<SavedWindowState>;
+    const raw = (loadJsonValue(WINDOW_STATE_PATH) ?? {}) as Partial<SavedWindowState>;
     const width = typeof raw.width === "number" && Number.isFinite(raw.width) ? Math.max(820, Math.min(8000, Math.round(raw.width))) : 1360;
     const height = typeof raw.height === "number" && Number.isFinite(raw.height) ? Math.max(560, Math.min(8000, Math.round(raw.height))) : 900;
     const x = typeof raw.x === "number" && Number.isFinite(raw.x) ? Math.round(raw.x) : undefined;
@@ -2099,6 +2227,34 @@ function assertTrustedSender(event: Electron.IpcMainInvokeEvent): void {
 let scheduleRunnerActive = false;
 let schedulerTimer: NodeJS.Timeout | null = null;
 
+function stopSchedulerTimer(): void {
+  if (schedulerTimer) clearInterval(schedulerTimer);
+  schedulerTimer = null;
+}
+function startSchedulerTimer(): void {
+  if (schedulerTimer) return;
+  schedulerTimer = setInterval(() => {
+    if (isQuitting) return;
+    void processDueAgentSchedules().catch((error: unknown) => {
+      recordOperation("schedule", "tick failed: " + (error instanceof Error ? error.message : String(error)));
+    });
+    try {
+      const currentTask = agentTasks.find(task => task.id === activeAgentTaskId);
+      if (proactiveEngine.evaluatePending(currentTask ? currentTask.workspacePath : workspaceProject.path)) publishAgentWorkspaceSnapshot();
+    } catch (error) {
+      recordOperation("proactive", "pending evaluation failed: " + (error instanceof Error ? error.message : String(error)));
+    }
+  }, 15_000);
+  schedulerTimer.unref();
+}
+async function waitForScheduleRunnerIdle(timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (scheduleRunnerActive && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  if (scheduleRunnerActive) recordOperation("schedule", "still active after " + timeoutMs + "ms during shutdown");
+}
+
 function agentOperationBusy(): boolean {
   return isAgentOperationBusy({
     scheduleRunnerActive,
@@ -2164,9 +2320,11 @@ function memoryDreamTaskEligible(task: AgentTask): boolean {
 }
 
 async function processDueMemoryDreamingSchedules(): Promise<void> {
+  if (isQuitting) return;
   const due = copilotAgent.listDueMemoryDreamSchedules(Date.now(), 10);
   if (!due.length) return;
   for (const schedule of due) {
+    if (isQuitting) break;
     if (!copilotAgent.claimMemoryDreamSchedule(schedule.scope, Date.now())) continue;
     const eligibleTask = agentTasks
       .filter(task => task.workspacePath === schedule.scope && memoryDreamTaskEligible(task))
@@ -2260,6 +2418,10 @@ async function processDueMemoryDreamingSchedules(): Promise<void> {
 
 async function processDueAgentSchedules(manualScheduleId?: string): Promise<void> {
   const manual = Boolean(manualScheduleId);
+  if (isQuitting) {
+    if (manual) throw new Error("应用正在退出，不能运行定时任务。");
+    return;
+  }
   if (agentOperationBusy()) {
     if (manual) throw new Error("Agent 正在运行，请完成当前请求后再立即运行定时任务。");
     return;
@@ -2277,6 +2439,7 @@ async function processDueAgentSchedules(manualScheduleId?: string): Promise<void
       if (!currentDefinition) continue;
       if (!manual && (!currentDefinition.enabled || Date.parse(currentDefinition.runAt) > Date.now()
         || currentDefinition.updatedAt !== candidate.updatedAt || currentDefinition.runAt !== candidate.runAt)) continue;
+      if (isQuitting) break;
       if (copilotAgent.isBusy()) break;
 
       const schedule: AgentSchedule = {
@@ -2340,11 +2503,14 @@ async function processDueAgentSchedules(manualScheduleId?: string): Promise<void
           ];
           if (captured?.answer.trim()) messages.push({ id: randomUUID(), kind: "assistant", content: captured.answer.trim(), createdAt: Date.now() });
           if (errorText) messages.push({ id: randomUUID(), kind: "error", content: errorText, createdAt: Date.now() });
-          agentTraceStore.saveSessionItems(runTask.sessionId, runTask.workspacePath, messages);
-          writeJsonAtomic(currentAgentSessionPath(runTask.sessionId), { version: 1, updatedAt: Date.now(), items: messages });
           runTask.lastRunAt = Date.now();
-          runTask.updatedAt = Date.now();
-          persistAgentTasks();
+          try {
+            // Single-writer session persistence (SQLite via saveAgentSession);
+            // a failure here must not skip the run/schedule state updates below.
+            saveAgentSession(messages, runTask.id);
+          } catch (error) {
+            recordOperation("schedule", "session save failed for run " + runId + ": " + (error instanceof Error ? error.message : String(error)));
+          }
         }
 
         const finishedAt = Date.now();
@@ -2357,7 +2523,8 @@ async function processDueAgentSchedules(manualScheduleId?: string): Promise<void
           savedRun.durationMs = Math.max(0, finishedAt - runStartedAt);
           savedRun.resultPreview = captured?.answer.trim().slice(0, 1200) || undefined;
           savedRun.error = errorText ? errorText.slice(0, 2000) : undefined;
-          persistAgentScheduleRuns();
+          try { persistAgentScheduleRuns(); }
+          catch (error) { recordOperation("schedule", "run record persist failed for run " + runId + ": " + (error instanceof Error ? error.message : String(error))); }
         }
 
         const current = agentSchedules.find(item => item.id === schedule.id);
@@ -2384,7 +2551,8 @@ async function processDueAgentSchedules(manualScheduleId?: string): Promise<void
             }
           }
           current.updatedAt = finishedAt;
-          persistAgentSchedules();
+          try { persistAgentSchedules(); }
+          catch (error) { recordOperation("schedule", "schedule persist failed for " + schedule.id + ": " + (error instanceof Error ? error.message : String(error))); }
         }
 
         recordAgentTrace("schedule.completed", {
@@ -2993,8 +3161,41 @@ function registerIpcHandlers(): void {
     const { canceled, filePaths } = await dialog.showOpenDialog({ title: "选择 Agent Data 目录", properties: ["openDirectory", "createDirectory"] });
     if (canceled || !filePaths[0]) return agentTraceStore.getDirectory();
     const directory = path.resolve(filePaths[0]);
-    agentTraceStore.setDirectory(directory);
-    writeJsonAtomic(AGENT_DATA_SETTINGS_PATH, { directory });
+    if (directory === agentTraceStore.getDirectory()) return directory;
+    const previousDirectory = agentTraceStore.getDirectory();
+    // Transactional switch: (1) close the current store so its WAL is
+    // checkpointed, (2) copy the trace database into the new directory when
+    // that directory has no database yet (existing data there is respected,
+    // never overwritten), (3) persist the choice, (4) reopen. Any failure
+    // before the reopen restores both the settings file and the old store,
+    // instead of committing in memory while disk still points at the old
+    // directory (which stranded new data as orphans on restart).
+    const previousIsFileBacked = previousDirectory !== ":memory:";
+    if (previousIsFileBacked) agentTraceStore.close();
+    try {
+      if (previousIsFileBacked) {
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+        const sourceDb = path.join(previousDirectory, "agent-traces.sqlite");
+        const targetDb = path.join(directory, "agent-traces.sqlite");
+        if (!existsSync(targetDb) && existsSync(sourceDb)) copyFileSync(sourceDb, targetDb);
+      }
+      writeJsonAtomic(AGENT_DATA_SETTINGS_PATH, { directory });
+    } catch (error) {
+      recordOperation("agent-data", "directory switch aborted before reopen: " + (error instanceof Error ? error.message : String(error)));
+      try { agentTraceStore.setDirectory(previousDirectory); }
+      catch (reopenError) { recordOperation("agent-data", "reopening previous directory failed: " + (reopenError instanceof Error ? reopenError.message : String(reopenError))); }
+      throw error;
+    }
+    try {
+      agentTraceStore.setDirectory(directory);
+    } catch (error) {
+      recordOperation("agent-data", "opening new directory failed; restoring previous: " + (error instanceof Error ? error.message : String(error)));
+      try { writeJsonAtomic(AGENT_DATA_SETTINGS_PATH, { directory: previousDirectory }); }
+      catch (rollbackError) { recordOperation("agent-data", "settings rollback failed: " + (rollbackError instanceof Error ? rollbackError.message : String(rollbackError))); }
+      try { agentTraceStore.setDirectory(previousDirectory); }
+      catch (reopenError) { recordOperation("agent-data", "reopening previous directory failed: " + (reopenError instanceof Error ? reopenError.message : String(reopenError))); }
+      throw error;
+    }
     recordAgentTrace("agent-data.directory-changed", { directory }, "completed");
     return directory;
   });
@@ -3141,9 +3342,22 @@ function registerIpcHandlers(): void {
     }).safeParse(input);
     if (!parsed.success) throw new Error("Invalid Agent settings.");
     if (parsed.data.provider === "codebuddy" && !AGENT_DEV_MODE) throw new Error("CodeBuddy is disabled in this build.");
-    await copilotAgent.configure(parsed.data);
-    agentSettings = parsed.data;
-    writeJsonAtomic(SETTINGS_PATH, { ...agentSettings, toolPermissionModelVersion: 2 });
+    // Persist first, then apply: a disk failure leaves both copies untouched,
+    // and a configure failure rolls the file back to the previous settings
+    // instead of leaving memory and disk permanently diverged.
+    const previousSettings = agentSettings;
+    writeJsonAtomic(SETTINGS_PATH, { ...parsed.data, toolPermissionModelVersion: 2 });
+    try {
+      await copilotAgent.configure(parsed.data);
+    } catch (error) {
+      try {
+        writeJsonAtomic(SETTINGS_PATH, { ...previousSettings, toolPermissionModelVersion: 2 });
+      } catch (rollbackError) {
+        recordOperation("agent-settings", "settings rollback persist failed: " + (rollbackError instanceof Error ? rollbackError.message : String(rollbackError)));
+      }
+      throw error;
+    }
+    agentSettings = copilotAgent.getSettings();
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("agent:settings-updated", agentSettings);
     if (agentPanelWindow && !agentPanelWindow.isDestroyed()) agentPanelWindow.webContents.send("agent:settings-updated", agentSettings);
     return copilotAgent.getSettings();
@@ -3489,27 +3703,8 @@ function registerIpcHandlers(): void {
 
 }
 
-app.setAppUserModelId(APP_ID);
-installCrashHandlers();
-recordOperation("app", `start ${app.getVersion()} ${process.platform}/${process.arch}`);
-void primeLoginShellEnvironment();
-
-const hasSingleInstanceLock = app.requestSingleInstanceLock();
-if (!hasSingleInstanceLock) {
-  app.quit();
-} else {
-  app.on("second-instance", () => {
-    if (!app.isReady()) return;
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      createMainWindow();
-      return;
-    }
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    if (!mainWindow.isVisible()) mainWindow.show();
-    mainWindow.focus();
-  });
-}
-
+// Single-instance lock, crash handlers and the start journal entry are
+// installed at the top of this module, before any state loading (see above).
 if (hasSingleInstanceLock) {
   app.whenReady().then(async () => {
     browserSession = session.fromPartition(BROWSER_PARTITION);
@@ -3527,13 +3722,10 @@ if (hasSingleInstanceLock) {
     registerIpcHandlers();
     installApplicationMenu();
     createMainWindow();
-    schedulerTimer = setInterval(() => {
-      void processDueAgentSchedules();
-      const currentTask=agentTasks.find(task=>task.id===activeAgentTaskId);
-      if(proactiveEngine.evaluatePending(currentTask?currentTask.workspacePath:workspaceProject.path))publishAgentWorkspaceSnapshot();
-    },15_000);
-    schedulerTimer.unref();
-    void processDueAgentSchedules();
+    startSchedulerTimer();
+    void processDueAgentSchedules().catch((error: unknown) => {
+      recordOperation("schedule", "startup run failed: " + (error instanceof Error ? error.message : String(error)));
+    });
     const startupTask=agentTasks.find(task=>task.id===activeAgentTaskId);
     if(startupTask)startProactiveWorkspaceWatcher(startupTask);
     proactiveEngine.ingest({eventId:"app-start:"+Date.now(),type:"app.activated",occurredAt:Date.now(),
@@ -3548,6 +3740,8 @@ if (hasSingleInstanceLock) {
         sessionId:currentTask?.sessionId??null,payload:{source:"activation"}});
       publishAgentWorkspaceSnapshot();
     });
+  }).catch((error: unknown) => {
+    recordOperation("app", "startup failed: " + (error instanceof Error ? error.message : String(error)));
   });
 }
 
@@ -3657,24 +3851,50 @@ function stopAgentForQuit(): Promise<void> {
 async function shutdown(): Promise<void> {
   if (quitState !== "idle") return;
   quitState = "confirming";
+  // Stop accepting new work first: previously the scheduler kept ticking
+  // through the confirmation dialog and stop timeout, so a run could start
+  // while the app was already tearing down (then be reported as a crashed
+  // run on next launch).
+  isQuitting = true;
+  stopSchedulerTimer();
 
-  if (copilotAgent.isBusy()) {
+  if (copilotAgent.isBusy() || scheduleRunnerActive) {
     let proceed = true;
     try { proceed = await confirmQuitWhileBusy(); }
     catch { /* a failed dialog must not trap the user in the app */ }
-    if (!proceed) { quitState = "idle"; return; }
+    if (!proceed) {
+      quitState = "idle";
+      isQuitting = false;
+      startSchedulerTimer();
+      return;
+    }
   }
 
   quitState = "stopping";
-  isQuitting = true;
   saveWindowState();
   recordOperation("app", "quit");
-  await stopAgentForQuit();
-  try { await localApiServer?.stop(); }
-  catch (error) { recordOperation("local-api", "shutdown failed: " + (error instanceof Error ? error.message : String(error))); }
-  localApiServer = null;
-  await cleanupScheduleBrowserResourcesForQuit();
-
+  try {
+    await stopAgentForQuit();
+    // Let an in-flight schedule run finish its (now failure-isolated) final
+    // persistence before any database is closed underneath it.
+    await waitForScheduleRunnerIdle(3000);
+    try {
+      let disposeTimer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        copilotAgent.dispose(),
+        new Promise<void>((resolve) => { disposeTimer = setTimeout(resolve, 5000); disposeTimer.unref(); }),
+      ]);
+      if (disposeTimer) clearTimeout(disposeTimer);
+    } catch (error) {
+      recordOperation("app", "copilot dispose failed: " + (error instanceof Error ? error.message : String(error)));
+    }
+    try { await localApiServer?.stop(); }
+    catch (error) { recordOperation("local-api", "shutdown failed: " + (error instanceof Error ? error.message : String(error))); }
+    localApiServer = null;
+    await cleanupScheduleBrowserResourcesForQuit();
+  } catch (error) {
+    recordOperation("app", "shutdown step failed: " + (error instanceof Error ? error.message : String(error)));
+  }
   quitState = "ready";
   app.quit();
 }
@@ -3687,13 +3907,18 @@ app.on("before-quit", (event) => {
     return;
   }
   event.preventDefault();
-  void shutdown();
+  void shutdown().catch((error: unknown) => {
+    recordOperation("app", "shutdown failed: " + (error instanceof Error ? error.message : String(error)));
+  });
 });
 
 app.on("will-quit", () => {
-  if (schedulerTimer) clearInterval(schedulerTimer);
-  schedulerTimer = null;
+  stopSchedulerTimer();
   stopProactiveWorkspaceWatcher();
+  // copilotAgent.dispose() already ran on the async shutdown path; this
+  // synchronous close is the fallback for quits that bypass it (and is
+  // idempotent, so running it twice is harmless).
+  copilotAgent.closeMemoryStoresSync();
   proactiveStore.close();
   agentTraceStore.close();
   disposeLoginShellEnvironment();

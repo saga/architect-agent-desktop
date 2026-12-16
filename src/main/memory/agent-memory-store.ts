@@ -205,6 +205,7 @@ function sourceRegistrableDomain(hostname: string): string {
 
 export class AgentMemoryStore {
   private readonly database: DatabaseSync;
+  private closed = false;
 
   constructor(databasePath: string) {
     const directory = path.dirname(databasePath);
@@ -1792,5 +1793,9 @@ export class AgentMemoryStore {
     return lines.join("\n").slice(0,budget);
   }
 
-  close():void{this.database.close();}
+  close():void{
+    if(this.closed)return;
+    this.closed=true;
+    try{this.database.close();}catch{/* already closed */}
+  }
 }

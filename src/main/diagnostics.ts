@@ -149,8 +149,32 @@ async function handleFatal(kind: string, error: unknown): Promise<void> {
   app.exit(1);
 }
 
-/** Catch main-process failures and route them to a native recovery dialog. */
+const REJECTION_DEDUPE_MS = 5000;
+let lastRejectionKey = "";
+let lastRejectionAt = 0;
+
+/**
+ * A rejected floating promise (a scheduler tick, a background trace write,
+ * a transient disk error) must not kill the app mid-request. Record it for
+ * diagnosis and keep running; only `uncaughtException` is fatal because the
+ * process state can no longer be trusted. Identical reasons arriving in a
+ * tight loop are recorded once per dedupe window to avoid log flooding.
+ */
+export function handleUnhandledRejection(reason: unknown): string | null {
+  const text = formatError(reason);
+  const key = reason instanceof Error ? `${reason.name}: ${reason.message}` : text.split("\n")[0];
+  const now = Date.now();
+  if (key === lastRejectionKey && now - lastRejectionAt < REJECTION_DEDUPE_MS) return null;
+  lastRejectionKey = key;
+  lastRejectionAt = now;
+  recordOperation("unhandledRejection", summarize(text));
+  const logPath = recordCrash("unhandledRejection", reason);
+  console.error(`[unhandledRejection] ${text}`);
+  return logPath;
+}
+
+/** Catch main-process failures: fatal exceptions get a dialog, rejections do not. */
 export function installCrashHandlers(): void {
   process.on("uncaughtException", (error) => { void handleFatal("uncaughtException", error); });
-  process.on("unhandledRejection", (reason) => { void handleFatal("unhandledRejection", reason); });
+  process.on("unhandledRejection", (reason) => { handleUnhandledRejection(reason); });
 }

@@ -92,7 +92,7 @@ Task、对话、Expert、定时任务和运行记录均保存在本机。Expert 
 
 ## Agent Data 与运行记录
 
-默认数据目录为 Electron userData 下的 `agent-data/`，主要文件为 `agent-traces.sqlite`。可在「Agent 与插件配置」中更改目录。切换目录不会搬移或删除旧目录的数据；之后的新事件写入新目录。
+默认数据目录为 Electron userData 下的 `agent-data/`，主要文件为 `agent-traces.sqlite`。可在「Agent 与插件配置」中更改目录。切换时会先关闭当前库并将 `agent-traces.sqlite` 复制到新目录（新目录已有该文件时不覆盖、直接使用其已有数据），再原子地持久化新目录配置并重新打开；任何一步失败都会恢复旧目录与旧配置。旧目录的数据副本不会被删除。
 
 记录内容包括用户输入与可见会话快照、模型输出增量、Provider 运行事件、工具调用参数和结果、错误、请求状态及工作区上下文。事件会按 Trace 关联并分配本地序号，敏感字段会在写入前脱敏，超过 1 MiB 的事件会标记为不完整。
 
