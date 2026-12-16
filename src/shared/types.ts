@@ -66,7 +66,67 @@ export const DEFAULT_AGENT_SETTINGS: AgentSettings = {
   systemPrompt: "You are a helpful desktop browser agent. Use browser tools to inspect the current page before answering, explain what you did, and keep responses concise. The application safety rules take priority over this prompt.",
 };
 
-export interface CopilotEvent { type: "status" | "delta" | "thinking" | "message" | "error" | "done" | "tool" | "a2ui" | "a2ui-v1" | "interaction"; taskId?: string; status?: string; text?: string; streaming?: boolean; interactionId?: string; timestamp?: number; toolId?: string; toolName?: string; toolDetail?: string; toolState?: "running" | "done" | "error"; }
+/**
+ * Provider events are a discriminated union: each variant carries only the
+ * fields its producer actually sends, so renderer handlers narrow by `type`
+ * instead of defensive optional-field checks on one bag type.
+ */
+export type CopilotEvent = { taskId?: string } & (
+  | { type: "status"; status: string }
+  | { type: "delta"; text: string; streaming?: boolean }
+  | { type: "thinking"; text: string; streaming?: boolean }
+  | { type: "message"; text: string }
+  | { type: "error"; text: string }
+  | { type: "done" }
+  | { type: "tool"; toolId?: string; toolName?: string; toolDetail?: string; toolState?: "running" | "done" | "error" }
+  | { type: "a2ui"; text: string }
+  | { type: "a2ui-v1"; text: string }
+  | { type: "interaction"; text: string; interactionId?: string; timestamp?: number }
+);
+
+/** A2UI 1.0 action sent from the renderer canvas back to the agent (shared contract). */
+export interface RendererToAgentAction {
+  name: string;
+  surfaceId: string;
+  sourceComponentId: string;
+  timestamp: string;
+  context: Record<string, unknown>;
+  userMessage?: string;
+  metadata?: { extensions?: Record<string, unknown> };
+}
+export interface RendererToAgentMessage {
+  version: "1.0";
+  action: RendererToAgentAction;
+}
+
+/** Shape returned by AgentTraceStore.listSessions over IPC (validated again in the renderer). */
+export interface AgentTraceSession {
+  id: string;
+  workspacePath: string | null;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+  eventCount: number;
+  lastMessagePreview: string | null;
+  lastMessageKind: string | null;
+  lastEventType: string | null;
+}
+
+/** Shape returned by AgentTraceStore.query over IPC (`data` is the parsed payload). */
+export interface AgentTraceEvent {
+  id: string;
+  sessionId: string;
+  traceId: string;
+  sequence: number;
+  timestamp: string;
+  workspacePath: string | null;
+  provider: string | null;
+  model: string | null;
+  type: string;
+  status: string | null;
+  payloadComplete: boolean;
+  data: unknown;
+}
 
 export type AgentPreferenceStrength = "explicit" | "strong_signal" | "repeated_correction";
 export type AgentPreferencePriority = "normal" | "high";
@@ -133,6 +193,57 @@ export interface AgentMemoryDreamSchedule {
   consecutiveFailures: number;
   updatedAt: number;
 }
+/** One row of `memory_dream_runs` as listed over IPC (snake_case column names preserved). */
+export interface AgentMemoryDreamRunSummary {
+  id: string;
+  status: string;
+  purpose: string;
+  summary: string | null;
+  source_count: number;
+  max_source_created_at: number;
+  created_at: number;
+  started_at: number;
+  completed_at: number | null;
+  operation_count: number;
+  rollback_reason: string | null;
+}
+
+/** A published knowledge page (representation) as listed over IPC. */
+export interface AgentMemoryRepresentationView {
+  id: string;
+  slug: string;
+  title: string;
+  content: string;
+  sourceNoteIds: string[];
+  updatedAt: number;
+  version: number;
+  status: "active" | "archived";
+}
+
+/** One row of `memory_relationships` as listed over IPC (snake_case column names preserved). */
+export interface AgentMemoryRelationship {
+  id: string;
+  scope_key: string;
+  source_note_id: string;
+  target_note_id: string;
+  relationship: string;
+  details: string;
+  source_refs_json: string;
+  created_at: number;
+}
+
+/** One committed Dreaming operation (audit detail); before/after are JSON snapshots. */
+export interface AgentMemoryDreamOperation {
+  sequence: number;
+  entityType: string;
+  entityId: string;
+  operation: string;
+  before: string | null;
+  after: string | null;
+  reason: string;
+  createdAt: number;
+}
+
 export interface AgentMemorySnapshot {
   taskId: string;
   workspacePath: string | null;
@@ -140,9 +251,9 @@ export interface AgentMemorySnapshot {
   dreamSchedule: AgentMemoryDreamSchedule;
   embeddingIndex: { enabled: boolean; provider: "disabled" | "ollama"; baseUrl: string; model: string; indexed: number; missing: number; total: number };
   notes: AgentMemoryNoteView[];
-  relationships: Array<Record<string, unknown>>;
-  knowledge: Array<Record<string, unknown>>;
-  dreamRuns: Array<Record<string, unknown>>;
+  relationships: AgentMemoryRelationship[];
+  knowledge: AgentMemoryRepresentationView[];
+  dreamRuns: AgentMemoryDreamRunSummary[];
 }
 export interface AgentMemoryDreamRunDetail {
   run: {
@@ -157,7 +268,7 @@ export interface AgentMemoryDreamRunDetail {
     maxSourceCreatedAt: number;
     evidence: Array<{ sourceId: string; sessionId: string; messageId: string; kind: string; content: string; createdAt: number; contentHash: string; revision?: number }>;
   };
-  operations: Array<Record<string, unknown>>;
+  operations: AgentMemoryDreamOperation[];
 }
 
 export interface AgentSessionItem {
@@ -331,7 +442,11 @@ export interface AgentSkillSummary { id: string; name: string; description: stri
 
 export interface AgentTraceQuery { sessionId?: string; traceId?: string; type?: string; limit?: number; }
 
+/** Bump when the preload surface changes incompatibly; the renderer refuses to run against a mismatched preload instead of silently degrading. */
+export const BROWSER_API_VERSION = 1;
+
 export interface BrowserApi {
+  readonly browserApiVersion: typeof BROWSER_API_VERSION;
   getWorkspaceProject(): Promise<WorkspaceProject>;
   selectWorkspace(): Promise<WorkspaceProject | null>;
   clearWorkspace(): Promise<WorkspaceProject>;
@@ -377,9 +492,9 @@ export interface BrowserApi {
   openSessionExplorer(): Promise<void>;
   agentDataGetDirectory(): Promise<string>;
   agentDataSelectDirectory(): Promise<string>;
-  agentTraceListSessions(): Promise<Array<Record<string, unknown>>>;
+  agentTraceListSessions(): Promise<AgentTraceSession[]>;
   agentTraceListSessionItems(sessionId: string): Promise<AgentSessionItem[]>;
-  agentTraceQuery(query?: AgentTraceQuery): Promise<Array<Record<string, unknown>>>;
+  agentTraceQuery(query?: AgentTraceQuery): Promise<AgentTraceEvent[]>;
   pluginList(): Promise<PluginSummary[]>;
   pluginImport(): Promise<PluginSummary | null>;
   pluginSetEnabled(id: string, enabled: boolean): Promise<PluginSummary[]>;
@@ -403,7 +518,7 @@ export interface BrowserApi {
   agentSaveSettings(settings: AgentSettings): Promise<AgentSettings>;
   agentPickFiles(): Promise<string[]>;
   copilotSend(prompt: string, history?: AgentChatMessage[], taskId?: string, attachments?: string[]): Promise<void>;
-  agentA2uiMessage(message: unknown, taskId: string): Promise<void>;
+  agentA2uiMessage(message: RendererToAgentMessage, taskId: string): Promise<void>;
   agentA2uiRegisterSurfaces(taskId: string, surfaceIds: string[]): Promise<void>;
   agentMemorySetPinned(taskId: string, noteId: string, pinned: boolean): Promise<AgentMemoryNoteView>;
   agentMemoryArchiveNote(taskId: string, noteId: string): Promise<void>;

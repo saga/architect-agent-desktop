@@ -1,7 +1,8 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { AgentModelInfo, AgentProvider, AgentSessionItem, AgentSettings, AgentTask, AgentExpert, AgentSchedule, AgentWorkspacePreferences, AgentWorkspaceSnapshot, BrowserApi, BrowserDownloadEvent, PluginSummary, McpServerConfig, AgentSkillSummary, BrowserState, CopilotEvent, WorkspaceDocument, WorkspaceProject, AgentProactiveSettingsPatch, ProactiveFeedbackAction } from "../shared/types";
+import { BROWSER_API_VERSION, type AgentModelInfo, type AgentProvider, type AgentSessionItem, type AgentSettings, type AgentTask, type AgentExpert, type AgentSchedule, type AgentWorkspacePreferences, type AgentWorkspaceSnapshot, type BrowserApi, type BrowserDownloadEvent, type PluginSummary, type McpServerConfig, type AgentSkillSummary, type BrowserState, type CopilotEvent, type WorkspaceDocument, type WorkspaceProject, type AgentProactiveSettingsPatch, type ProactiveFeedbackAction } from "../shared/types";
 
 const api: BrowserApi = {
+  browserApiVersion: BROWSER_API_VERSION,
   getWorkspaceProject: () => ipcRenderer.invoke("workspace:get-project"),
   selectWorkspace: () => ipcRenderer.invoke("workspace:select-project"),
   clearWorkspace: () => ipcRenderer.invoke("workspace:clear-project"),

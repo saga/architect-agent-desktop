@@ -9,6 +9,8 @@ import {
   LegendComponent, TitleComponent, TooltipComponent, VisualMapComponent,
 } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
+import { Alert } from "antd";
+import { sanitizeEChartsOption } from "./chart-option-sanitize";
 
 echarts.use([
   BarChart, CandlestickChart, LineChart, PieChart, ScatterChart,
@@ -22,31 +24,12 @@ export interface FinancialChartProps {
   label?: string;
 }
 
-function sanitizeOption(value: EChartsOption | Record<string, unknown>): EChartsOption {
-  const serialized = JSON.stringify(value);
-  if (serialized.length > 50_000) throw new Error("图表配置超过 50 KB。");
-  const parsed = JSON.parse(serialized) as Record<string, unknown>;
-  const sanitize = (input: unknown): unknown => {
-    if (Array.isArray(input)) return input.map(sanitize);
-    if (!input || typeof input !== "object") return input;
-    const output: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(input as Record<string, unknown>)) {
-      if (key === "formatter" || key === "extraCssText") continue;
-      output[key] = sanitize(item);
-    }
-    return output;
-  };
-  const safe = sanitize(parsed) as Record<string, unknown>;
-  if (safe.tooltip && typeof safe.tooltip === "object" && !Array.isArray(safe.tooltip)) {
-    safe.tooltip = { ...(safe.tooltip as Record<string, unknown>), renderMode: "richText" };
-  }
-  return safe as EChartsOption;
-}
-
 export default function FinancialChart({ option, height = 360, label }: FinancialChartProps) {
   const elementRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<ReturnType<typeof echarts.init> | null>(null);
-  const safeOption = useMemo(() => sanitizeOption(option), [option]);
+  // Fail closed with a warning card instead of throwing during render: an
+  // oversized/hostile agent-supplied option must never white-screen the window.
+  const sanitized = useMemo(() => sanitizeEChartsOption<EChartsOption | Record<string, unknown>>(option), [option]);
   const chartHeight = Math.max(220, Math.min(760, Number.isFinite(height) ? height : 360));
 
   useEffect(() => {
@@ -64,8 +47,10 @@ export default function FinancialChart({ option, height = 360, label }: Financia
   }, []);
 
   useEffect(() => {
-    chartRef.current?.setOption(safeOption, { notMerge: true, lazyUpdate: true });
-  }, [safeOption]);
+    if (sanitized.ok) chartRef.current?.setOption(sanitized.option, { notMerge: true, lazyUpdate: true });
+  }, [sanitized]);
+
+  if (!sanitized.ok) return <Alert type="warning" showIcon message="图表无法渲染" description={sanitized.error} />;
 
   return <figure className="agent-financial-chart" style={{ margin: 0, width: "100%" }} aria-label={label || "金融分析图表"}>
     {label && <figcaption style={{ fontWeight: 600, marginBottom: 8 }}>{label}</figcaption>}
