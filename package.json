@@ -12,11 +12,12 @@
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json",
     "build": "npm run clean && npm run typecheck && vite build && tsc -p tsconfig.electron.json",
-    "package:mac": "npm run typecheck && npm test && npm run build && npm run test:layout:run && cross-env NODE_USE_SYSTEM_CA=1 electron-builder --mac dmg zip --x64 --publish never",
-    "package:win": "npm run typecheck && npm test && npm run build && npm run test:layout:run && cross-env NODE_USE_SYSTEM_CA=1 ELECTRON_BUILDER_COMPRESSION_LEVEL=1 node scripts/package-win.mjs --win portable --x64 --publish never",
+    "build:python": "node scripts/build-python-runtime.mjs",
+    "package:mac": "npm run typecheck && npm test && npm run build && npm run build:python && npm run test:layout:run && cross-env NODE_USE_SYSTEM_CA=1 electron-builder --mac dmg zip --arm64 --publish never",
+    "package:win": "npm run typecheck && npm test && npm run build && npm run build:python && npm run test:layout:run && cross-env NODE_USE_SYSTEM_CA=1 ELECTRON_BUILDER_COMPRESSION_LEVEL=1 node scripts/package-win.mjs --win portable --x64 --publish never",
     "test:layout": "npm run build && npm run test:layout:run",
     "test": "vitest run",
-    "package": "npm run typecheck && npm test && npm run build && npm run test:layout:run && cross-env NODE_USE_SYSTEM_CA=1 electron-builder --x64 --publish never",
+    "package": "npm run typecheck && npm test && npm run build && npm run build:python && npm run test:layout:run && cross-env NODE_USE_SYSTEM_CA=1 electron-builder --publish never",
     "test:layout:run": "node --test tests/layout-engine.test.mjs",
     "test:schedule-browser-session": "node tests/schedule-browser-session.integration.mjs",
     "test:utility-process-runtime": "node tests/utility-process-runtime.integration.mjs"
@@ -72,11 +73,14 @@
       "examples/**/*"
     ],
     "asar": true,
+    "extraResources": [
+      { "from": "build/python-runtime/current", "to": "python" }
+    ],
     "mac": {
       "category": "public.app-category.productivity",
       "target": [
-        "dmg",
-        "zip"
+        { "target": "dmg", "arch": ["arm64"] },
+        { "target": "zip", "arch": ["arm64"] }
       ]
     },
     "dmg": {

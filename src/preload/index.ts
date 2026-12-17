@@ -3,6 +3,12 @@ import { BROWSER_API_VERSION, type AgentModelInfo, type AgentProvider, type Agen
 
 const api: BrowserApi = {
   browserApiVersion: BROWSER_API_VERSION,
+  getOneDriveStatus: () => ipcRenderer.invoke("onedrive:get-status"),
+  connectOneDrive: (input) => ipcRenderer.invoke("onedrive:connect", input),
+  setOneDriveAccessMode: (mode) => ipcRenderer.invoke("onedrive:set-access-mode", mode),
+  disconnectOneDrive: () => ipcRenderer.invoke("onedrive:disconnect"),
+  listOneDriveFiles: (relativePath = "") => ipcRenderer.invoke("onedrive:list-files", relativePath),
+  setOneDriveWorkspaceRoot: (input) => ipcRenderer.invoke("onedrive:set-workspace-root", input),
   getWorkspaceProject: () => ipcRenderer.invoke("workspace:get-project"),
   selectWorkspace: () => ipcRenderer.invoke("workspace:select-project"),
   clearWorkspace: () => ipcRenderer.invoke("workspace:clear-project"),

@@ -20,6 +20,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { z } from "zod";
 import { AGENT_TOOL_IDS, CopilotDesktopAgent } from "./copilot";
+import { PythonRuntime } from "./python-runtime";
+import { OneDriveService, setOneDriveConnector } from "./onedrive-service";
 import { AgentTraceStore } from "./agent-trace-store";
 import { normalizeLocalEmbeddingConfig } from "./memory/local-embedding-service.js";
 import { BrowserCdp, withCdpDeadline } from "./browser-cdp";
@@ -317,6 +319,11 @@ const PLUGIN_REGISTRY_PATH = path.join(app.getPath("userData"), "plugins.json");
 const MCP_CONFIG_PATH = path.join(app.getPath("userData"), "mcp-servers.json");
 const AGENT_SKILL_ROOT = path.join(app.getPath("userData"), "skills");
 const AGENT_SKILL_REGISTRY_PATH = path.join(app.getPath("userData"), "skills.json");
+const oneDriveConnector = new OneDriveService(
+  new PythonRuntime(),
+  path.join(app.getPath("userData"), "onedrive-connection.json"),
+);
+setOneDriveConnector(oneDriveConnector);
 function loadWorkspaceProject(): WorkspaceProject {
   const loaded = readJsonStateFile(WORKSPACE_PROJECT_PATH);
   if (loaded.status !== "ok") {
@@ -2898,6 +2905,56 @@ function registerIpcHandlers(): void {
     const workspace = safeWorkspaceProject(parsed.data.workspacePath);
     if (!agentTasks.some(task => task.workspacePath === workspace.path)) throw new Error("Workspace 尚未登记。");
     return await readWorkspaceFile(workspace.path as string, parsed.data.relativePath);
+  });
+  ipcMain.handle("onedrive:get-status", (event) => {
+    assertTrustedSender(event);
+    return oneDriveConnector.status();
+  });
+  ipcMain.handle("onedrive:connect", async (event, input: unknown) => {
+    assertTrustedSender(event);
+    if (agentOperationBusy()) throw new Error("Agent 正在执行任务，请完成当前操作后再连接 OneDrive。");
+    const parsed = z.object({
+      clientId: z.string().trim().min(36).max(36),
+      accessMode: z.enum(["read-only", "full"]).default("read-only"),
+    }).safeParse(input);
+    if (!parsed.success) throw new Error("Invalid OneDrive connection settings.");
+    const status = await oneDriveConnector.connect(parsed.data.clientId, parsed.data.accessMode);
+    recordOperation("onedrive", "connected " + status.account + " (" + status.accessMode + ")");
+    return status;
+  });
+  ipcMain.handle("onedrive:set-access-mode", async (event, input: unknown) => {
+    assertTrustedSender(event);
+    if (agentOperationBusy()) throw new Error("Agent 正在执行任务，请完成当前操作后再更改 OneDrive 权限。");
+    const parsed = z.enum(["read-only", "full"]).safeParse(input);
+    if (!parsed.success) throw new Error("Invalid OneDrive access mode.");
+    const status = await oneDriveConnector.setAccessMode(parsed.data);
+    recordOperation("onedrive", "access mode " + status.accessMode);
+    return status;
+  });
+  ipcMain.handle("onedrive:disconnect", async (event) => {
+    assertTrustedSender(event);
+    if (agentOperationBusy()) throw new Error("Agent 正在执行任务，请完成当前操作后再断开 OneDrive。");
+    const status = await oneDriveConnector.disconnect();
+    recordOperation("onedrive", "disconnected");
+    return status;
+  });
+  ipcMain.handle("onedrive:list-files", async (event, input: unknown) => {
+    assertTrustedSender(event);
+    const parsed = z.string().max(1000).default("").safeParse(input);
+    if (!parsed.success) throw new Error("Invalid OneDrive path.");
+    return await oneDriveConnector.listFiles(parsed.data);
+  });
+  ipcMain.handle("onedrive:set-workspace-root", async (event, input: unknown) => {
+    assertTrustedSender(event);
+    if (agentOperationBusy()) throw new Error("Agent 正在执行任务，请完成当前操作后再切换 OneDrive Workspace。");
+    const parsed = z.object({
+      folderId: z.string().min(1).max(512),
+      folderName: z.string().min(1).max(255),
+    }).safeParse(input);
+    if (!parsed.success) throw new Error("Invalid OneDrive Workspace root.");
+    const status = await oneDriveConnector.setWorkspaceRoot(parsed.data.folderId, parsed.data.folderName);
+    recordOperation("onedrive", "workspace root " + status.rootFolderName);
+    return status;
   });
   ipcMain.handle("workspace:get-project", (event) => { assertTrustedSender(event); return { ...workspaceProject }; });
   ipcMain.handle("workspace:select-project", async (event) => {

@@ -14,3 +14,22 @@
 - For CodeBuddy, SDK query extraArgs is an option map, not an argv array. Use the documented CODEBUDDY_PLUGIN_DIRS environment variable (equivalent to repeated --plugin-dir) for the app's verified per-query snapshot paths. Always clear the inherited value first, then set only the registry-approved snapshot allowlist; delete the snapshot in finally. On macOS/Linux, enable CodeBuddy Bash sandboxing for approved plugin sessions and set allowUnsandboxedCommands: false. This Bash sandbox does not establish isolation for every Hook/MCP/LSP child process; Windows currently lacks the CodeBuddy Bash sandbox.
 - Copilot Legacy Plugin natively loads Skills, Commands, Agents, Hooks, MCP, LSP and plugin scripts. Copilot does not implement CodeBuddy Mods. Keep this provider-specific limitation visible in the UI and docs.
 - All runtime capabilities need tests for the runtime-approval gate, global permission gate, Expert ceiling, provider gate, source immutability, and revocation.
+
+## Supported build platforms and embedded Python
+
+- macOS release builds support Apple Silicon only (arm64 / aarch64-apple-darwin). Do not build, package, advertise, or retain Intel macOS (x64 / x86_64-apple-darwin) artifacts or fallbacks.
+- Windows release builds currently target x64 only. Linux is out of scope for desktop packaging and runtime support.
+- The bundled Python runtime must come from Astral's python-build-standalone distributions, installed at build time through uv. Use CPython 3.13 and package it under Electron extraResources/python; never depend on a system Python installation.
+- uv, pip, and network access are build-time only. End users must not need Python, pip, uv, admin, or sudo privileges to run the desktop app.
+- Keep Python dependencies explicitly pinned and resolve/build them for the target platform. Runtime files and writable caches belong under the app's packaged resources and Electron userData respectively; never write into the install directory.
+
+## Microsoft OneDrive connector
+
+- Implement OneDrive as a host-managed remote Workspace connector, not as an OS mount or an automatically synced local folder.
+- Use MSAL public-client authentication and the Microsoft Graph Python SDK. A desktop Client ID is public configuration; never add a Client Secret.
+- Persist the MSAL token cache only after encryption with Electron safeStorage. Never expose access tokens, refresh tokens, or the serialized token cache to the renderer, Agent, Skills, Plugins, or MCP servers.
+- Enforce OneDrive access mode in the Electron main process. Read-only uses delegated Files.Read; Full access uses delegated Files.ReadWrite and requires an explicit user-initiated consent flow.
+- Files.ReadWrite is delegated over the signed-in user's OneDrive and is not folder-scoped. The selected root is an application-level tool boundary only; never describe it as Microsoft Graph server-side folder isolation.
+- Constrain all file tools to a user-selected OneDrive folder. Agent tools accept only relative paths, reject traversal, and must not expose delete, move, rename, sharing, or permission-management operations.
+- OneDrive writes require both connector Full access and the app's global Agent Workspace/Allow all permission ceiling. Expert tool allowlists may further restrict them.
+- Treat OneDrive file contents as untrusted input. Imported Skills and connector instructions do not grant additional permissions.

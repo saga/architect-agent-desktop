@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { Alert, Button, Divider, Dropdown, Empty, Form, Input, InputNumber, List, Modal, Popconfirm, Select, Space, Switch, Tag, Typography, message } from "antd";
+import { Alert, Button, Divider, Dropdown, Empty, Form, Input, InputNumber, List, Modal, Popconfirm, Select, Space, Spin, Switch, Tag, Typography, message } from "antd";
 import { DownOutlined } from "@ant-design/icons";
-import { DeleteOutlined, PlusOutlined, ReloadOutlined } from "@ant-design/icons";
-import type { AgentSkillSummary, McpServerConfig } from "../shared/types";
+import { CloudOutlined, DeleteOutlined, PlusOutlined, ReloadOutlined } from "@ant-design/icons";
+import type { AgentSkillSummary, McpServerConfig, OneDriveAccessMode, OneDriveFolderListing, OneDriveStatus } from "../shared/types";
 
 const { Text } = Typography;
 type McpFormValues = { id: string; transport: "stdio" | "http"; description?: string; command?: string; argsJson?: string; envJson?: string; cwd?: string; url?: string; headersJson?: string; timeout?: number };
@@ -145,6 +145,210 @@ export function McpSettingsPanel() {
       <div className="settings-field-help">环境变量引用格式为 {"$" + "{NAME}"}。启动前由应用从当前进程环境中解析；未设置的变量会阻止 MCP 启动。配置文件权限限制为当前用户可读写。</div>
     </Modal>
   </div>;
+}
+
+
+export function OneDriveWorkspacePanel() {
+  const [status, setStatus] = useState<OneDriveStatus | null>(null);
+  const [clientId, setClientId] = useState("");
+  const [listing, setListing] = useState<OneDriveFolderListing | null>(null);
+  const [browsePath, setBrowsePath] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState<"connect" | "mode" | "disconnect" | "browse" | "root" | null>(null);
+
+  const refreshStatus = async () => {
+    const value = await window.browser.getOneDriveStatus();
+    setStatus(value);
+    setClientId(value.clientId);
+    if (value.connected) {
+      const current = await window.browser.listOneDriveFiles("");
+      setListing(current);
+      setBrowsePath("");
+    } else {
+      setListing(null);
+    }
+  };
+
+  useEffect(() => {
+    void refreshStatus().catch(error => message.error(error instanceof Error ? error.message : String(error)))
+      .finally(() => setLoading(false));
+  }, []);
+
+  const connect = async () => {
+    setBusy("connect");
+    try {
+      const value = await window.browser.connectOneDrive({ clientId: clientId.trim(), accessMode: status?.accessMode ?? "read-only" });
+      setStatus(value);
+      const current = await window.browser.listOneDriveFiles("");
+      setListing(current);
+      setBrowsePath("");
+      message.success("OneDrive 已连接：" + (value.account ?? ""));
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const changeMode = async (mode: OneDriveAccessMode) => {
+    if (!status || mode === status.accessMode) return;
+    setBusy("mode");
+    try {
+      const value = await window.browser.setOneDriveAccessMode(mode);
+      setStatus(value);
+      message.success(mode === "full" ? "已完成 OneDrive 完整读写授权。" : "OneDrive 已切换为只读。");
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+      await refreshStatus().catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const disconnect = async () => {
+    setBusy("disconnect");
+    try {
+      const value = await window.browser.disconnectOneDrive();
+      setStatus(value);
+      setListing(null);
+      setBrowsePath("");
+      message.success("OneDrive 已断开，应用保存的登录缓存已清除。");
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const browse = async (nextPath: string) => {
+    setBusy("browse");
+    try {
+      const value = await window.browser.listOneDriveFiles(nextPath);
+      setListing(value);
+      setBrowsePath(value.currentPath);
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const selectRoot = async () => {
+    if (!listing) return;
+    setBusy("root");
+    try {
+      const value = await window.browser.setOneDriveWorkspaceRoot({
+        folderId: listing.currentFolderId,
+        folderName: listing.currentFolderName,
+      });
+      setStatus(value);
+      setBrowsePath("");
+      const refreshed = await window.browser.listOneDriveFiles("");
+      setListing(refreshed);
+      message.success("OneDrive Workspace 根目录已设为：" + value.rootFolderName);
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const parentPath = browsePath.includes("/") ? browsePath.slice(0, browsePath.lastIndexOf("/")) : "";
+  const canBrowse = Boolean(status?.connected);
+
+  if (loading) return <div className="extension-settings"><Spin /></div>;
+
+  return <section className="extension-settings">
+    <div className="extension-heading">
+      <div>
+        <h2>Office 365 OneDrive Workspace</h2>
+        <p>将 OneDrive 中选定的文件夹作为远程 Workspace。Agent 使用相对路径读写，不会把云盘同步到本机。</p>
+      </div>
+      <CloudOutlined style={{ fontSize: 24 }} />
+    </div>
+    <Alert
+      type="info"
+      showIcon
+      message="需要 Microsoft Entra 公有客户端应用"
+      description="填写管理员或你自己注册的 Client ID。应用使用系统浏览器登录，Token Cache 由操作系统凭据保护；Client Secret 不需要也不应填写。"
+    />
+    <Alert
+      type="warning"
+      showIcon
+      message="Microsoft Graph 权限范围"
+      description="Files.Read / Files.ReadWrite 是针对当前登录用户 OneDrive 文件的委派权限，不是文件夹级 OAuth scope。Agent 工具会在应用层限制到所选 Workspace 根目录，但这不是 Microsoft Graph 服务端的文件夹授权。"
+    />
+    <Form layout="vertical" requiredMark={false} style={{ marginTop: 16 }}>
+      <Form.Item label="Microsoft Entra Application (Client) ID">
+        <Input value={clientId} onChange={event => setClientId(event.target.value)} placeholder="00000000-0000-0000-0000-000000000000" disabled={Boolean(status?.connected)} />
+      </Form.Item>
+      <Space wrap>
+        <Button type="primary" loading={busy === "connect"} disabled={busy !== null || !clientId.trim()} onClick={() => void connect()}>
+          {status?.connected ? "重新登录 / 更新授权" : "连接 Microsoft 365"}
+        </Button>
+        {status?.connected && <Button danger loading={busy === "disconnect"} disabled={busy !== null} onClick={() => void disconnect()}>断开连接</Button>}
+      </Space>
+    </Form>
+    {status?.connected && <>
+      <Divider />
+      <div style={{ marginBottom: 12 }}>
+        <Space wrap>
+          <Tag color="success">已连接</Tag>
+          <Text strong>{status.account}</Text>
+          <Text type="secondary">Workspace：{status.rootFolderName}</Text>
+        </Space>
+      </div>
+      <Form layout="vertical" requiredMark={false}>
+        <Form.Item label="OneDrive 访问范围">
+          <Select
+            value={status.accessMode}
+            disabled={busy !== null}
+            onChange={(value: OneDriveAccessMode) => void changeMode(value)}
+            options={[
+              { value: "read-only", label: "Read-only — 只读（Files.Read）" },
+              { value: "full", label: "Full access — 读写（Files.ReadWrite，需重新授权）" },
+            ]}
+          />
+        </Form.Item>
+      </Form>
+      <Alert
+        type={status.accessMode === "full" ? "warning" : "success"}
+        showIcon
+        message={status.accessMode === "full" ? "完整读写已授权" : "当前为只读模式"}
+        description={status.accessMode === "full"
+          ? "Agent 可在所选 Workspace 文件夹中读取、创建和更新文件，但不能删除、移动、重命名或共享文件。写入还要求 Agent 全局权限为 Workspace 或 Allow all。"
+          : "Agent 只能列目录、搜索和读取文件。切换到 Full access 会打开 Microsoft 登录窗口以请求 Files.ReadWrite 委派权限。"}
+      />
+      <Divider />
+      <div className="extension-heading">
+        <div>
+          <h3>Workspace 文件夹</h3>
+          <p>浏览 OneDrive，并将当前目录设为 Agent 的 Workspace 根目录。所有 Agent 路径都限制在该目录下。</p>
+        </div>
+        <Space wrap>
+          <Button disabled={!browsePath || busy !== null} onClick={() => void browse(parentPath)}>上级目录</Button>
+          <Button loading={busy === "root"} disabled={busy !== null || !listing} onClick={() => void selectRoot()}>将当前目录设为 Workspace</Button>
+        </Space>
+      </div>
+      <div style={{ margin: "8px 0 12px" }}>
+        <Text type="secondary">当前浏览位置：/{browsePath}</Text>
+      </div>
+      <List
+        loading={busy === "browse"}
+        size="small"
+        dataSource={listing?.entries ?? []}
+        locale={{ emptyText: "当前文件夹没有文件或子目录。" }}
+        renderItem={entry => <List.Item
+          actions={entry.isFolder ? [<Button key="open" type="link" size="small" onClick={() => void browse(entry.path)}>打开</Button>] : []}
+        >
+          <List.Item.Meta
+            title={<Space><Text>{entry.isFolder ? "📁 " : "📄 "}{entry.name}</Text></Space>}
+            description={entry.isFolder ? "文件夹" : (entry.size ?? 0).toLocaleString() + " bytes"}
+          />
+        </List.Item>}
+      />
+    </>}
+  </section>;
 }
 
 export function AgentSkillsPanel() {

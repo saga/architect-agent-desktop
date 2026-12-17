@@ -33,7 +33,7 @@ jobs:
       - if: runner.os == 'macOS'
         run: npx electron-builder --mac dmg zip --publish never
       - if: runner.os == 'Windows'
-        run: npx electron-builder --win nsis --publish never
+        run: npx electron-builder --win portable --x64 --publish never
       - if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:

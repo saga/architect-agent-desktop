@@ -56,6 +56,7 @@ export function filterAgentHostTools<T extends { name: string }>(
       (permission !== "none" && tool.name.startsWith("browser_")) ||
       ((permission === "assisted" || permission === "workspace") && (
         tool.name.startsWith("workspace_") ||
+        tool.name.startsWith("onedrive_") ||
         tool.name.startsWith("duckdb_") ||
         tool.name.startsWith("document_") ||
         tool.name.startsWith("memory_") ||
@@ -63,7 +64,7 @@ export function filterAgentHostTools<T extends { name: string }>(
         tool.name.startsWith("goal_context_")
       ));
     const permissionDeniesElevatedTool = (permission !== "allow-all" && elevatedTools.has(tool.name))
-      || (permission !== "workspace" && permission !== "allow-all" && tool.name === "workspace_write_file");
+      || (permission !== "workspace" && permission !== "allow-all" && (tool.name === "workspace_write_file" || tool.name === "onedrive_write_file"));
     return permissionAllowsTool &&
       !permissionDeniesElevatedTool &&
       expertAllowsTool(tool.name);

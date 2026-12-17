@@ -134,6 +134,34 @@ describe("Elevated Host tools", () => {
   });
 });
 
+describe("OneDrive Host tools", () => {
+  const readTools = [
+    { name: "onedrive_list_files" },
+    { name: "onedrive_read_file" },
+    { name: "onedrive_search_files" },
+  ];
+  const writeTool = [{ name: "onedrive_write_file" }];
+
+  it("allows OneDrive read tools in assisted and Workspace modes", () => {
+    expect(filterAgentHostTools(readTools, "assisted", [], true)).toEqual(readTools);
+    expect(filterAgentHostTools(readTools, "workspace", [], true)).toEqual(readTools);
+    expect(filterAgentHostTools(readTools, "allow-all", [], true)).toEqual(readTools);
+    expect(filterAgentHostTools(readTools, "none", [], true)).toEqual([]);
+    expect(filterAgentHostTools(readTools, "browser-only", [], true)).toEqual([]);
+  });
+
+  it("requires Workspace or Allow all for OneDrive writes", () => {
+    expect(filterAgentHostTools(writeTool, "assisted", [], true)).toEqual([]);
+    expect(filterAgentHostTools(writeTool, "workspace", [], true)).toEqual(writeTool);
+    expect(filterAgentHostTools(writeTool, "allow-all", [], true)).toEqual(writeTool);
+  });
+
+  it("still applies the Expert allowlist to OneDrive tools", () => {
+    expect(filterAgentHostTools(readTools, "allow-all", ["onedrive_read_file"], false))
+      .toEqual([{ name: "onedrive_read_file" }]);
+  });
+});
+
 describe("Tool permission and Expert ceilings", () => {
   const tools = [
     { name: "goal_context_list" },

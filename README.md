@@ -28,7 +28,7 @@ This is the browser foundation, not a complete replacement for Chrome, Edge or F
 - Node.js 24.5+.
 - npm.
 
-- macOS or Windows for native packaging. Development can also run on Linux.
+- macOS Apple Silicon or Windows x64 for desktop packaging. Linux is out of scope.
 
 ## Development
 
@@ -52,13 +52,13 @@ On macOS:
 
     npm run package:mac
 
-This produces DMG and ZIP distributions for Apple Silicon and Intel Macs.
+This produces DMG and ZIP distributions for Apple Silicon (arm64) only. Intel Macs are not supported.
 
 On Windows:
 
     npm run package:win
 
-This produces a per-user NSIS installer and a portable executable for x64 and ARM64.
+This produces a portable executable for Windows x64. Build it on a Windows x64 runner because the embedded Python distribution must match the target OS and architecture.
 
 ### Running without administrator privileges
 
@@ -83,6 +83,20 @@ Remote pages run with nodeIntegration: false, contextIsolation: true and sandbox
 ## Local project workspace
 
 Choose **打开工作区** in the main toolbar to select a local project directory. The selected directory is restored on restart, becomes the Agent working directory where supported, and has its own conversation history. See [本地项目工作区设计](docs/architecture/LOCAL-WORKSPACE.md) for permission behavior and file boundaries.
+
+## Embedded Python Runtime
+
+桌面包内置 CPython 3.13，发行版来自 Astral [python-build-standalone](https://docs.astral.sh/python-build-standalone/)，由构建阶段的 uv 下载并安装依赖。Python Runtime 位于 Electron resources/python，不依赖用户机器上的 Python、pip 或 uv。
+
+本地开发或打包前需要安装 uv，然后运行 npm run build:python。正式打包命令会自动执行该步骤。当前构建矩阵为 macOS Apple Silicon 和 Windows x64。
+
+## Office 365 OneDrive Workspace
+
+在 Agent Settings → OneDrive 中配置 Microsoft Entra 公有客户端应用 Client ID，使用系统浏览器完成登录。Entra 应用注册时选择 Public client/native mobile & desktop application，添加 http://localhost 回调 URI；在 API permissions 中添加 Microsoft Graph 的 Delegated permissions：Files.Read（只读）和 Files.ReadWrite（完整读写）。不要创建 Client Secret，也不要配置 Application permissions。组织租户可能要求管理员批准用户同意。
+
+OneDrive 可选 Read-only 或 Full access。只读模式请求 Files.Read；完整读写模式会再次打开 Microsoft 登录流程，请求 Files.ReadWrite。Full access 只开放所选 Workspace 文件夹内的读取、创建和更新，不提供删除、移动、重命名、共享或权限管理工具。Agent 写入还需要全局工具权限为 Workspace 或 Allow all。 注意：Files.ReadWrite 在 Microsoft Graph 层面是对当前登录用户 OneDrive 文件的委派权限，并非文件夹级 scope。所选根目录限制由桌面应用 Main Process 的工具实现执行，是应用层约束，不等于服务端文件夹授权。
+
+OneDrive 不会同步到本机目录。Agent 使用相对于所选根目录的路径浏览、搜索、读取和写入；主进程负责路径约束和权限校验。MSAL Token Cache 使用 Electron safeStorage 加密，保存在当前用户的数据目录。只读切换会在应用侧撤掉写工具，不代表 Microsoft Entra 已撤销此前同意的 Graph 权限；要撤销 OAuth 授权，应在 Microsoft 账户/组织的应用授权管理处操作。详细设计见 [OneDrive Workspace Connector](docs/architecture/ONEDRIVE-WORKSPACE-CONNECTOR.md)。
 
 ## Pure Agent 工作模式
 

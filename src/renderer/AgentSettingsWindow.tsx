@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, Button, Form, Input, Radio, Select, Spin, message, List, Switch, Popconfirm, Tag, Divider, Space } from "antd";
-import { ApiOutlined, AppstoreOutlined, CodeOutlined, DatabaseOutlined, SettingOutlined } from "@ant-design/icons";
+import { ApiOutlined, AppstoreOutlined, CloudOutlined, CodeOutlined, DatabaseOutlined, SettingOutlined } from "@ant-design/icons";
 import MemoryManager from "./MemoryManager";
-import { AgentSkillsPanel, McpSettingsPanel } from "./AgentExtensionsSettings";
+import { AgentSkillsPanel, McpSettingsPanel, OneDriveWorkspacePanel } from "./AgentExtensionsSettings";
 import type { AgentModelInfo, AgentProvider, AgentSettings, AgentToolPermission, PluginSummary } from "../shared/types";
 
 const DEFAULT_SETTINGS: AgentSettings = {
@@ -13,7 +13,7 @@ const DEFAULT_SETTINGS: AgentSettings = {
 export default function AgentSettingsWindow() {
   const [settings, setSettings] = useState<AgentSettings>(DEFAULT_SETTINGS);
   const [codeBuddyEnabled, setCodeBuddyEnabled] = useState(false);
-  const [activeSection, setActiveSection] = useState<"agent" | "mcp" | "skills" | "memory" | "plugins">("agent");
+  const [activeSection, setActiveSection] = useState<"agent" | "mcp" | "skills" | "memory" | "plugins" | "onedrive">("agent");
   const [models, setModels] = useState<AgentModelInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [inspecting, setInspecting] = useState(false);
@@ -164,6 +164,7 @@ export default function AgentSettingsWindow() {
           <div className="settings-sidebar-label">WORKSPACE</div>
           <Button type="text" className={"settings-nav-item" + (activeSection === "agent" ? " active" : "")} icon={<SettingOutlined />} onClick={() => setActiveSection("agent")}>Agent</Button>
           <Button type="text" className={"settings-nav-item" + (activeSection === "mcp" ? " active" : "")} icon={<ApiOutlined />} onClick={() => setActiveSection("mcp")}>MCP Servers</Button>
+          <Button type="text" className={"settings-nav-item" + (activeSection === "onedrive" ? " active" : "")} icon={<CloudOutlined />} onClick={() => setActiveSection("onedrive")}>OneDrive</Button>
           <Button type="text" className={"settings-nav-item" + (activeSection === "skills" ? " active" : "")} icon={<CodeOutlined />} onClick={() => setActiveSection("skills")}>Agent Skills</Button>
           <Button type="text" className={"settings-nav-item" + (activeSection === "memory" ? " active" : "")} icon={<DatabaseOutlined />} onClick={() => setActiveSection("memory")}>Memory & Dreaming</Button>
           <div className="settings-sidebar-label settings-sidebar-label-spaced">EXTENSIONS</div>
@@ -276,6 +277,7 @@ export default function AgentSettingsWindow() {
       </section>
       </>}
       {activeSection === "mcp" && <McpSettingsPanel />}
+      {activeSection === "onedrive" && <OneDriveWorkspacePanel />}
       {activeSection === "skills" && <AgentSkillsPanel />}
       {activeSection === "memory" && <MemoryManager />}
       {activeSection === "plugins" && <section className="plugin-manager">

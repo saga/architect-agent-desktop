@@ -1,0 +1,4 @@
+# Direct runtime dependencies for the built-in Office 365 OneDrive connector.
+# Transitive dependencies are resolved with hashes by scripts/build-python-runtime.mjs.
+msal==1.40.0
+msgraph-sdk==1.67.0

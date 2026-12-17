@@ -440,6 +440,32 @@ export type McpServerConfig =
   | { id: string; transport: "http"; enabled: boolean; description?: string; url: string; headers: Record<string, string>; timeout?: number };
 export interface AgentSkillSummary { id: string; name: string; description: string; enabled: boolean; }
 
+export type OneDriveAccessMode = "read-only" | "full";
+export interface OneDriveStatus {
+  configured: boolean;
+  connected: boolean;
+  clientId: string;
+  accessMode: OneDriveAccessMode;
+  account: string | null;
+  rootFolderId: string;
+  rootFolderName: string;
+}
+export interface OneDriveEntry {
+  id: string;
+  name: string;
+  path: string;
+  isFolder: boolean;
+  size: number | null;
+  modifiedAt: string | null;
+  webUrl: string | null;
+}
+export interface OneDriveFolderListing {
+  currentFolderId: string;
+  currentFolderName: string;
+  currentPath: string;
+  entries: OneDriveEntry[];
+}
+
 export interface AgentTraceQuery { sessionId?: string; traceId?: string; type?: string; limit?: number; }
 
 /** Bump when the preload surface changes incompatibly; the renderer refuses to run against a mismatched preload instead of silently degrading. */
@@ -447,6 +473,12 @@ export const BROWSER_API_VERSION = 1;
 
 export interface BrowserApi {
   readonly browserApiVersion: typeof BROWSER_API_VERSION;
+  getOneDriveStatus(): Promise<OneDriveStatus>;
+  connectOneDrive(input: { clientId: string; accessMode: OneDriveAccessMode }): Promise<OneDriveStatus>;
+  setOneDriveAccessMode(mode: OneDriveAccessMode): Promise<OneDriveStatus>;
+  disconnectOneDrive(): Promise<OneDriveStatus>;
+  listOneDriveFiles(path?: string): Promise<OneDriveFolderListing>;
+  setOneDriveWorkspaceRoot(input: { folderId: string; folderName: string }): Promise<OneDriveStatus>;
   getWorkspaceProject(): Promise<WorkspaceProject>;
   selectWorkspace(): Promise<WorkspaceProject | null>;
   clearWorkspace(): Promise<WorkspaceProject>;
