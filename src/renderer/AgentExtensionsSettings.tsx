@@ -254,7 +254,6 @@ export function OneDriveWorkspacePanel() {
   };
 
   const parentPath = browsePath.includes("/") ? browsePath.slice(0, browsePath.lastIndexOf("/")) : "";
-  const canBrowse = Boolean(status?.connected);
 
   if (loading) return <div className="extension-settings"><Spin /></div>;
 
