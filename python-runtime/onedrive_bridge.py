@@ -15,7 +15,8 @@ import sys
 from typing import Any
 
 import msal
-from azure.core.credentials import AccessToken, TokenCredential
+from azure.core.credentials import AccessToken
+from azure.core.credentials_async import AsyncTokenCredential
 from msgraph import GraphServiceClient
 from msgraph.generated.models.drive_item import DriveItem
 from msgraph.generated.models.file import File
@@ -35,8 +36,8 @@ class ConnectorError(Exception):
     pass
 
 
-class MsalTokenCredential(TokenCredential):
-    """Synchronous Azure TokenCredential adapter backed by MSAL's cache."""
+class MsalTokenCredential(AsyncTokenCredential):
+    """Async Azure credential adapter backed by MSAL's serializable cache."""
 
     def __init__(self, application: msal.PublicClientApplication, account: dict[str, Any],
                  scopes: list[str]) -> None:
@@ -44,8 +45,7 @@ class MsalTokenCredential(TokenCredential):
         self.account = account
         self.scopes = scopes
 
-    def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
-        requested = list(scopes) or self.scopes
+    def _acquire_token(self, requested: list[str]) -> AccessToken:
         result = self.application.acquire_token_silent(requested, account=self.account)
         if not result or "access_token" not in result:
             raise ConnectorError(
@@ -53,7 +53,11 @@ class MsalTokenCredential(TokenCredential):
             )
         return AccessToken(result["access_token"], int(result["expires_on"]))
 
-    def close(self) -> None:
+    async def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
+        requested = list(scopes) or self.scopes
+        return await asyncio.to_thread(self._acquire_token, requested)
+
+    async def close(self) -> None:
         return None
 
 

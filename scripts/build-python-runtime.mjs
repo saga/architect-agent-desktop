@@ -72,8 +72,9 @@ run("uv", [
   "--requirement", lockFile,
 ]);
 
-run(pythonExecutable, ["-c", "import msal; from msgraph import GraphServiceClient; from azure.core.credentials import AccessToken, TokenCredential; print('python-runtime-ok')"], { PYTHONPATH: sitePackages, PYTHONNOUSERSITE: "1" });
+
 await cp(path.join(root, "python-runtime", "onedrive_bridge.py"), path.join(output, "onedrive_bridge.py"));
+run(pythonExecutable, ["-c", "from onedrive_bridge import MsalTokenCredential; from azure.core.credentials_async import AsyncTokenCredential; assert issubclass(MsalTokenCredential, AsyncTokenCredential); print('python-runtime-ok')"], { PYTHONPATH: sitePackages + path.delimiter + output, PYTHONNOUSERSITE: "1" });
 const relativeExecutable = path.relative(output, pythonExecutable).split(path.sep).join("/");
 await writeFile(path.join(output, "runtime.json"), JSON.stringify({
   pythonVersion: "3.13",
